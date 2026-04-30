@@ -1,0 +1,89 @@
+.wcpr-campaign-box {
+	background: #f9f7ff;
+	border: 1px solid #c9b8e8;
+	border-left: 4px solid #7f54b3;
+	border-radius: 4px;
+	padding: 16px 20px;
+	margin: 0 0 24px;
+}
+
+.wcpr-campaign-box__title {
+	margin: 0 0 12px;
+	font-size: 1em;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: .05em;
+	color: #7f54b3;
+}
+
+.wcpr-campaign-box__details {
+	list-style: none;
+	margin: 0 0 16px;
+	padding: 0;
+}
+
+.wcpr-campaign-box__details li {
+	display: flex;
+	gap: 8px;
+	padding: 3px 0;
+	font-size: .95em;
+}
+
+.wcpr-label {
+	font-weight: 600;
+	min-width: 80px;
+}
+
+.wcpr-status-active {
+	color: #28a745;
+	font-weight: 600;
+}
+
+/* Progress bar */
+.wcpr-progress {
+	margin: 0 0 14px;
+}
+
+.wcpr-progress__bar {
+	background: #e0d6f0;
+	border-radius: 100px;
+	height: 10px;
+	overflow: hidden;
+}
+
+.wcpr-progress__fill {
+	background: #7f54b3;
+	height: 100%;
+	border-radius: 100px;
+	transition: width .4s ease;
+}
+
+.wcpr-progress__label {
+	margin: 6px 0 0;
+	font-size: .85em;
+	color: #555;
+}
+
+.wcpr-campaign-box__notice {
+	margin: 0;
+	font-size: .85em;
+	color: #666;
+	font-style: italic;
+}
+
+/* Checkout terms */
+.wcpr-checkout-terms {
+	background: #fffbe6;
+	border: 1px solid #f0d080;
+	border-radius: 4px;
+	padding: 16px 20px;
+	margin: 24px 0;
+}
+
+.wcpr-checkout-terms h3 {
+	margin: 0 0 12px;
+}
+
+.wcpr-checkout-terms .form-row {
+	margin: 0;
+}

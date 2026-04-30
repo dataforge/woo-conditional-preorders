@@ -1,0 +1,40 @@
+.wcpr-admin-wrap table.wp-list-table {
+	margin-top: 16px;
+}
+
+.wcpr-admin-wrap th {
+	font-weight: 600;
+}
+
+#wcpr_conditional_preorder_data .options_group {
+	border-bottom: 1px solid #eee;
+}
+
+#wcpr_conditional_preorder_data .options_group:last-child {
+	border-bottom: 0;
+}
+
+/* Show/hide deposit fields based on charge mode */
+#wcpr_conditional_preorder_data ._wcpr_deposit_type_field,
+#wcpr_conditional_preorder_data ._wcpr_deposit_amount_field {
+	display: none;
+}
+
+#wcpr_conditional_preorder_data.deposit-mode ._wcpr_deposit_type_field,
+#wcpr_conditional_preorder_data.deposit-mode ._wcpr_deposit_amount_field {
+	display: block;
+}
+
+/* Show/hide revenue goal field */
+#wcpr_conditional_preorder_data ._wcpr_goal_revenue_field {
+	display: none;
+}
+
+#wcpr_conditional_preorder_data.goal-revenue ._wcpr_goal_revenue_field,
+#wcpr_conditional_preorder_data.goal-both ._wcpr_goal_revenue_field {
+	display: block;
+}
+
+#wcpr_conditional_preorder_data.goal-revenue ._wcpr_goal_quantity_field {
+	display: none;
+}

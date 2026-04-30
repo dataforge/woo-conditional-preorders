@@ -1,0 +1,68 @@
+<?php
+/**
+ * Plugin Name: Woo Conditional Preorders
+ * Plugin URI:  https://video.dataforge.us
+ * Description: Conditional preorder campaigns for WooCommerce. Customers reserve a product; payment is only charged if the campaign goal is met before the deadline.
+ * Version:     1.0.0
+ * Requires at least: 5.8
+ * Requires PHP: 7.4
+ * Author:      Dataforge
+ * License:     GPL-2.0-or-later
+ * Text Domain: woo-conditional-preorders
+ * Domain Path: /languages
+ * WC requires at least: 7.0
+ * WC tested up to: 9.5
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+define( 'WCPR_VERSION', '1.0.0' );
+define( 'WCPR_DB_VERSION', '1.0.0' );
+define( 'WCPR_PLUGIN_FILE', __FILE__ );
+define( 'WCPR_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
+define( 'WCPR_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
+define( 'WCPR_AS_GROUP', 'woo-conditional-preorders' );
+
+// Declare HPOS compatibility.
+add_action( 'before_woocommerce_init', function () {
+	if ( class_exists( \Automattic\WooCommerce\Utilities\FeaturesUtil::class ) ) {
+		\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'custom_order_tables', __FILE__, true );
+	}
+} );
+
+register_activation_hook( __FILE__, 'wcpr_activate' );
+register_deactivation_hook( __FILE__, 'wcpr_deactivate' );
+
+function wcpr_activate(): void {
+	update_option( '_wcpr_db_version', WCPR_DB_VERSION );
+	if ( ! get_option( '_wcpr_installed_at' ) ) {
+		update_option( '_wcpr_installed_at', time() );
+	}
+	flush_rewrite_rules();
+}
+
+function wcpr_deactivate(): void {
+	flush_rewrite_rules();
+
+	if ( function_exists( 'as_unschedule_all_actions' ) ) {
+		as_unschedule_all_actions( 'wcpr_check_campaign_deadlines', [], WCPR_AS_GROUP );
+		as_unschedule_all_actions( 'wcpr_charge_campaign_orders', [], WCPR_AS_GROUP );
+		as_unschedule_all_actions( 'wcpr_retry_failed_charges', [], WCPR_AS_GROUP );
+	}
+}
+
+add_action( 'plugins_loaded', function () {
+	if ( ! class_exists( 'WooCommerce' ) ) {
+		add_action( 'admin_notices', function () {
+			echo '<div class="notice notice-error"><p>' .
+				esc_html__( 'Woo Conditional Preorders requires WooCommerce to be active.', 'woo-conditional-preorders' ) .
+				'</p></div>';
+		} );
+		return;
+	}
+
+	require_once WCPR_PLUGIN_DIR . 'includes/class-wcpr-plugin.php';
+	WCPR_Plugin::get_instance()->init();
+} );
