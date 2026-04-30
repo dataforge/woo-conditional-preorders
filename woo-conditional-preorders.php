@@ -48,8 +48,7 @@ function wcpr_deactivate(): void {
 
 	if ( function_exists( 'as_unschedule_all_actions' ) ) {
 		as_unschedule_all_actions( 'wcpr_check_campaign_deadlines', [], WCPR_AS_GROUP );
-		as_unschedule_all_actions( 'wcpr_charge_campaign_orders', [], WCPR_AS_GROUP );
-		as_unschedule_all_actions( 'wcpr_retry_failed_charges', [], WCPR_AS_GROUP );
+		as_unschedule_all_actions( 'wcpr_as_charge_campaign', [], WCPR_AS_GROUP );
 	}
 }
 

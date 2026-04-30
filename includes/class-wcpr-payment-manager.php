@@ -234,10 +234,7 @@ class WCPR_Payment_Manager {
 			}
 		}
 
-		WCPR_Campaign_Manager::set_campaign_state(
-			$product_id,
-			$failed === 0 ? WCPR_Campaign_Manager::STATE_FUNDED : WCPR_Campaign_Manager::STATE_FUNDED
-		);
+		WCPR_Campaign_Manager::set_campaign_state( $product_id, WCPR_Campaign_Manager::STATE_FUNDED );
 
 		WCPR_Campaign_Manager::release_charge_lock( $product_id );
 

@@ -23,7 +23,9 @@ class WCPR_Cart_Checkout {
 
 		// Save acceptance proof and set order status.
 		add_action( 'woocommerce_checkout_create_order', [ __CLASS__, 'save_terms_to_order' ], 10, 2 );
-		add_action( 'woocommerce_checkout_order_processed', [ __CLASS__, 'handle_order_processed' ], 10, 1 );
+		// Priority 30: must run after WCPR_Payment_Manager::capture_stripe_token (priority 20)
+		// so the Stripe token meta is already written before we verify it.
+		add_action( 'woocommerce_checkout_order_processed', [ __CLASS__, 'handle_order_processed' ], 30, 1 );
 
 		// Block guest checkout for preorder carts.
 		add_filter( 'woocommerce_checkout_registration_required', [ __CLASS__, 'require_registration' ] );
@@ -344,14 +346,16 @@ class WCPR_Cart_Checkout {
 	// -------------------------------------------------------------------------
 
 	private static function order_has_verified_payment_token( WC_Order $order ): bool {
-		// Check for a WooCommerce payment token stored on the order.
-		$token_id = $order->get_meta( '_wcpr_payment_token_id' );
-		if ( $token_id ) {
+		// Our meta keys — written by WCPR_Payment_Manager::capture_stripe_token at priority 20.
+		if ( $order->get_meta( '_wcpr_payment_token_id' ) ) {
 			return true;
 		}
-		// Stripe meta set by WCPR_Payment_Manager during checkout.
-		$pm_id = $order->get_meta( '_wcpr_stripe_payment_method_id' );
-		if ( $pm_id ) {
+		if ( $order->get_meta( '_wcpr_stripe_payment_method_id' ) ) {
+			return true;
+		}
+		// Native WC Stripe meta — set by the gateway during process_payment(), before our hooks.
+		// Belt-and-suspenders fallback in case capture_stripe_token couldn't copy the value.
+		if ( $order->get_meta( '_stripe_customer_id' ) ) {
 			return true;
 		}
 		return false;
