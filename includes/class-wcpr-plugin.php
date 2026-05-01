@@ -17,12 +17,22 @@ class WCPR_Plugin {
 	private function __construct() {}
 
 	public function init(): void {
-		$this->load_textdomain();
+		$this->maybe_run_migrations();
 		$this->includes();
 		$this->init_modules();
+		add_action( 'init', [ $this, 'load_textdomain' ] );
 	}
 
-	private function load_textdomain(): void {
+	private function maybe_run_migrations(): void {
+		$installed = get_option( '_wcpr_db_version', '0' );
+		if ( version_compare( $installed, WCPR_DB_VERSION, '>=' ) ) {
+			return;
+		}
+		// Placeholder: add versioned migration routines here as the schema evolves.
+		update_option( '_wcpr_db_version', WCPR_DB_VERSION );
+	}
+
+	public function load_textdomain(): void {
 		load_plugin_textdomain(
 			'woo-conditional-preorders',
 			false,
@@ -39,6 +49,8 @@ class WCPR_Plugin {
 		require_once WCPR_PLUGIN_DIR . 'includes/class-wcpr-payment-manager.php';
 		require_once WCPR_PLUGIN_DIR . 'includes/class-wcpr-emails.php';
 		require_once WCPR_PLUGIN_DIR . 'includes/class-wcpr-cron.php';
+		require_once WCPR_PLUGIN_DIR . 'includes/class-wcpr-payment-update.php';
+		require_once WCPR_PLUGIN_DIR . 'includes/class-wcpr-shortcode.php';
 
 		if ( is_admin() ) {
 			require_once WCPR_PLUGIN_DIR . 'includes/class-wcpr-admin.php';
@@ -53,6 +65,8 @@ class WCPR_Plugin {
 		WCPR_Payment_Manager::init();
 		WCPR_Emails::init();
 		WCPR_Cron::init();
+		WCPR_Payment_Update::init();
+		WCPR_Shortcode::init();
 
 		if ( is_admin() ) {
 			WCPR_Admin::init();
@@ -63,7 +77,7 @@ class WCPR_Plugin {
 	}
 
 	public function enqueue_frontend_assets(): void {
-		if ( ! is_product() && ! is_checkout() ) {
+		if ( ! is_product() && ! is_checkout() && ! is_account_page() ) {
 			return;
 		}
 		wp_enqueue_style(

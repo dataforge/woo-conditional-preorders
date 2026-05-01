@@ -30,6 +30,7 @@ class WCPR_Email_Campaign_Failed extends WC_Email {
 
 		$order = $order_id instanceof WC_Order ? $order_id : wc_get_order( $order_id );
 		if ( ! $order ) {
+			$this->restore_locale();
 			return;
 		}
 

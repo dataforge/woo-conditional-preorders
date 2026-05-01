@@ -24,14 +24,31 @@ printf(
 
 echo esc_html__( 'Your conditional preorder reservation has been confirmed. Your payment method has been verified and saved, but you will not be charged today.', 'woo-conditional-preorders' ) . "\n\n";
 
+$goal_type     = WCPR_Campaign_Manager::get_goal_type( $product_id );
+$goal_quantity = WCPR_Campaign_Manager::get_goal_quantity( $product_id );
+$goal_revenue  = WCPR_Campaign_Manager::get_goal_revenue( $product_id );
+
+if ( 'revenue' === $goal_type ) {
+	$goal_text = esc_html( strip_tags( wc_price( $goal_revenue ) ) );
+} elseif ( 'both' === $goal_type ) {
+	$goal_text = sprintf(
+		/* translators: 1: quantity, 2: revenue */
+		esc_html__( '%1$s reservations and %2$s', 'woo-conditional-preorders' ),
+		number_format_i18n( $goal_quantity ),
+		strip_tags( wc_price( $goal_revenue ) )
+	);
+} else {
+	$goal_text = number_format_i18n( $goal_quantity ) . ' ' . esc_html__( 'reservations', 'woo-conditional-preorders' );
+}
+
 printf(
 	esc_html__( 'Campaign: %s', 'woo-conditional-preorders' ) . "\n",
 	WCPR_Campaign_Manager::get_campaign_name( $product_id )
 );
 
 printf(
-	esc_html__( 'Goal: %s reservations', 'woo-conditional-preorders' ) . "\n",
-	number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) )
+	esc_html__( 'Goal: %s', 'woo-conditional-preorders' ) . "\n",
+	$goal_text
 );
 
 if ( $deadline ) {

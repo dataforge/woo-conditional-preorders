@@ -38,3 +38,23 @@
 #wcpr_conditional_preorder_data.goal-revenue ._wcpr_goal_quantity_field {
 	display: none;
 }
+
+/* Show/hide reminder day checkboxes based on reminders enabled */
+#wcpr_conditional_preorder_data ._wcpr_reminder_days_field {
+	display: none;
+}
+
+#wcpr_conditional_preorder_data.reminders-enabled ._wcpr_reminder_days_field {
+	display: block;
+}
+
+/* Show/hide retry interval and max attempts based on retry enabled */
+#wcpr_conditional_preorder_data ._wcpr_retry_max_attempts_field,
+#wcpr_conditional_preorder_data ._wcpr_retry_interval_days_field {
+	display: none;
+}
+
+#wcpr_conditional_preorder_data.retry-enabled ._wcpr_retry_max_attempts_field,
+#wcpr_conditional_preorder_data.retry-enabled ._wcpr_retry_interval_days_field {
+	display: block;
+}

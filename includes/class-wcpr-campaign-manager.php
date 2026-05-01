@@ -17,6 +17,12 @@ class WCPR_Campaign_Manager {
 		'processing',
 	];
 
+	/** Statuses eligible for a fresh charge batch (excludes wcpr-charge-pending to prevent double-charging interrupted batches). */
+	const CHARGEABLE_STATUSES = [
+		'wcpr-reserved',
+		'wcpr-goal-met',
+	];
+
 	/** Campaign state values stored in product meta. */
 	const STATE_DRAFT     = 'draft';
 	const STATE_ACTIVE    = 'active';
@@ -27,8 +33,19 @@ class WCPR_Campaign_Manager {
 	const STATE_CANCELLED = 'cancelled';
 	const STATE_COMPLETED = 'completed';
 
+	/** Time-to-live for campaign locks (seconds). */
+	const LOCK_TTL_SECONDS = 300;
+
+	/** Time-to-live for charge locks (seconds). */
+	const CHARGE_LOCK_TTL_SECONDS = 1800;
+
 	public static function init(): void {
 		add_action( 'wcpr_order_reserved', [ __CLASS__, 'on_order_reserved' ], 10, 2 );
+		// Bust progress cache when a reservation changes.
+		add_action( 'wcpr_order_reserved', [ __CLASS__, 'bust_progress_cache' ], 5, 2 );
+		add_action( 'wcpr_order_charge_failed', [ __CLASS__, 'bust_progress_cache_from_order' ], 5, 4 );
+		add_action( 'wcpr_reservation_cancelled_campaign_failed', [ __CLASS__, 'bust_progress_cache_from_order' ], 5, 2 );
+		add_action( 'wcpr_reservation_cancelled_admin', [ __CLASS__, 'bust_progress_cache_from_order' ], 5, 2 );
 	}
 
 	// -------------------------------------------------------------------------
@@ -83,6 +100,12 @@ class WCPR_Campaign_Manager {
 	 * if a variation has the flag set to 'no', its quantity/revenue are excluded.
 	 */
 	public static function get_progress( int $product_id ): array {
+		$transient_key = 'wcpr_campaign_progress_' . $product_id;
+		$cached        = get_transient( $transient_key );
+		if ( false !== $cached ) {
+			return $cached;
+		}
+
 		$orders = wc_get_orders( [
 			'status'     => self::COUNTABLE_STATUSES,
 			'limit'      => -1,
@@ -108,11 +131,21 @@ class WCPR_Campaign_Manager {
 
 			$reserved_qty    = (int) $order->get_meta( '_wcpr_reserved_quantity' );
 			$reserved_amount = (float) $order->get_meta( '_wcpr_reserved_amount' );
-			$quantity        += max( 1, $reserved_qty );
+			$quantity        += max( 0, $reserved_qty );
 			$revenue         += $reserved_amount;
 		}
 
-		return compact( 'quantity', 'revenue' );
+		$result = compact( 'quantity', 'revenue' );
+		set_transient( $transient_key, $result, 60 );
+		return $result;
+	}
+
+	public static function bust_progress_cache( int $order_id, int $product_id ): void {
+		delete_transient( 'wcpr_campaign_progress_' . $product_id );
+	}
+
+	public static function bust_progress_cache_from_order( WC_Order $order, int $product_id ): void {
+		delete_transient( 'wcpr_campaign_progress_' . $product_id );
 	}
 
 	public static function get_goal_quantity( int $product_id ): int {
@@ -129,6 +162,7 @@ class WCPR_Campaign_Manager {
 
 	/**
 	 * Returns a progress percentage (0–100) for display.
+	 * For 'both' goal type, returns the lower of the two percentages since both must be met.
 	 */
 	public static function get_progress_percent( int $product_id ): float {
 		$goal_type = self::get_goal_type( $product_id );
@@ -140,6 +174,14 @@ class WCPR_Campaign_Manager {
 				return 0.0;
 			}
 			return min( 100.0, round( ( $progress['revenue'] / $goal ) * 100, 1 ) );
+		}
+
+		if ( 'both' === $goal_type ) {
+			$qty_goal = self::get_goal_quantity( $product_id );
+			$rev_goal = self::get_goal_revenue( $product_id );
+			$qty_pct  = $qty_goal ? min( 100.0, round( ( $progress['quantity'] / $qty_goal ) * 100, 1 ) ) : 0.0;
+			$rev_pct  = $rev_goal ? min( 100.0, round( ( $progress['revenue'] / $rev_goal ) * 100, 1 ) ) : 0.0;
+			return min( $qty_pct, $rev_pct );
 		}
 
 		$goal = self::get_goal_quantity( $product_id );
@@ -162,15 +204,20 @@ class WCPR_Campaign_Manager {
 
 		switch ( $goal_type ) {
 			case 'revenue':
-				return $progress['revenue'] >= self::get_goal_revenue( $product_id );
+				$goal = self::get_goal_revenue( $product_id );
+				return $goal > 0 && $progress['revenue'] >= $goal;
 
 			case 'both':
-				return $progress['quantity'] >= self::get_goal_quantity( $product_id )
-					&& $progress['revenue'] >= self::get_goal_revenue( $product_id );
+				$qty_goal = self::get_goal_quantity( $product_id );
+				$rev_goal = self::get_goal_revenue( $product_id );
+				return $qty_goal > 0 && $rev_goal > 0
+					&& $progress['quantity'] >= $qty_goal
+					&& $progress['revenue'] >= $rev_goal;
 
 			case 'quantity':
 			default:
-				return $progress['quantity'] >= self::get_goal_quantity( $product_id );
+				$goal = self::get_goal_quantity( $product_id );
+				return $goal > 0 && $progress['quantity'] >= $goal;
 		}
 	}
 
@@ -193,19 +240,38 @@ class WCPR_Campaign_Manager {
 			return;
 		}
 
-		self::set_campaign_state( $product_id, self::STATE_GOAL_MET );
+		// Acquire a goal-met lock (atomic INSERT IGNORE) so two simultaneous checkouts
+		// that both reach the goal boundary only fire the transition once. Without this,
+		// both would pass is_goal_met() and both would fire wcpr_campaign_goal_reached,
+		// resulting in duplicate emails and duplicate auto-charge scheduling attempts.
+		$lock_key = '_wcpr_goal_met_lock_' . $product_id;
+		if ( ! self::acquire_timed_lock( $lock_key, self::LOCK_TTL_SECONDS ) ) {
+			return;
+		}
 
-		// Upgrade all reserved orders to wcpr-goal-met.
-		self::transition_reserved_orders_to_goal_met( $product_id );
+		try {
+			// Re-read state: another concurrent request may have already transitioned
+			// this campaign between is_goal_met() above and the lock acquisition.
+			if ( self::STATE_ACTIVE !== self::get_campaign_state( $product_id ) ) {
+				return;
+			}
 
-		/**
-		 * Fires when a campaign reaches its goal.
-		 *
-		 * @param int $product_id
-		 */
-		do_action( 'wcpr_campaign_goal_reached', $product_id );
+			self::set_campaign_state( $product_id, self::STATE_GOAL_MET );
 
-		WCPR_Logger::info( sprintf( 'Campaign goal reached for product #%d (triggered by order #%d).', $product_id, $order_id ) );
+			// Upgrade all reserved orders to wcpr-goal-met.
+			self::transition_reserved_orders_to_goal_met( $product_id );
+
+			/**
+			 * Fires when a campaign reaches its goal.
+			 *
+			 * @param int $product_id
+			 */
+			do_action( 'wcpr_campaign_goal_reached', $product_id );
+
+			WCPR_Logger::info( sprintf( 'Campaign goal reached for product #%d (triggered by order #%d).', $product_id, $order_id ) );
+		} finally {
+			delete_option( $lock_key );
+		}
 	}
 
 	// -------------------------------------------------------------------------
@@ -250,30 +316,50 @@ class WCPR_Campaign_Manager {
 	}
 
 	private static function handle_expired_campaign( int $product_id ): void {
-		if ( self::is_goal_met( $product_id ) ) {
-			self::set_campaign_state( $product_id, self::STATE_GOAL_MET );
-			self::transition_reserved_orders_to_goal_met( $product_id );
-			do_action( 'wcpr_campaign_goal_reached', $product_id );
-			WCPR_Logger::info( sprintf( 'Campaign deadline passed — goal met. Product #%d', $product_id ) );
+		// Acquire a deadline lock to prevent two concurrent AS workers from both
+		// transitioning the same campaign when the hourly job fires with overlap.
+		$lock_key = '_wcpr_deadline_lock_' . $product_id;
+		if ( ! self::acquire_timed_lock( $lock_key, self::LOCK_TTL_SECONDS ) ) {
 			return;
 		}
 
-		$behavior = get_post_meta( $product_id, '_wcpr_deadline_behavior', true ) ?: 'cancel';
+		try {
+			// Re-read state: another process may have already transitioned this campaign
+			// (e.g. a concurrent reservation that just met the goal) between when the
+			// get_posts() query ran and now. Bail if no longer ACTIVE to avoid double-firing.
+			if ( self::STATE_ACTIVE !== self::get_campaign_state( $product_id ) ) {
+				return;
+			}
 
-		if ( 'cancel' === $behavior ) {
-			self::set_campaign_state( $product_id, self::STATE_FAILED );
-			self::cancel_reserved_orders( $product_id );
+			if ( self::is_goal_met( $product_id ) ) {
+				self::set_campaign_state( $product_id, self::STATE_GOAL_MET );
+				self::transition_reserved_orders_to_goal_met( $product_id );
+				do_action( 'wcpr_campaign_goal_reached', $product_id );
+				WCPR_Logger::info( sprintf( 'Campaign deadline passed — goal met. Product #%d', $product_id ) );
+				return;
+			}
 
-			/**
-			 * Fires when a campaign fails (deadline passed, goal not met, cancellations applied).
-			 *
-			 * @param int $product_id
-			 */
-			do_action( 'wcpr_campaign_failed', $product_id );
-			WCPR_Logger::info( sprintf( 'Campaign failed — reserved orders cancelled. Product #%d', $product_id ) );
-		} else {
-			// Leave as active for manual review — just log.
-			WCPR_Logger::info( sprintf( 'Campaign deadline passed without goal — left pending for manual review. Product #%d', $product_id ) );
+			$behavior = get_post_meta( $product_id, '_wcpr_deadline_behavior', true ) ?: 'cancel';
+
+			if ( 'cancel' === $behavior ) {
+				self::set_campaign_state( $product_id, self::STATE_FAILED );
+				self::cancel_reserved_orders( $product_id );
+
+				/**
+				 * Fires when a campaign fails (deadline passed, goal not met, cancellations applied).
+				 *
+				 * @param int $product_id
+				 */
+				do_action( 'wcpr_campaign_failed', $product_id );
+				WCPR_Logger::info( sprintf( 'Campaign failed — reserved orders cancelled. Product #%d', $product_id ) );
+			} else {
+				// Expired "pending/manual review" campaigns must not remain ACTIVE because that
+				// creates mixed state semantics (expired by date, yet active by state).
+				self::set_campaign_state( $product_id, self::STATE_CANCELLED );
+				WCPR_Logger::info( sprintf( 'Campaign deadline passed without goal — moved to cancelled for manual review. Product #%d', $product_id ) );
+			}
+		} finally {
+			delete_option( $lock_key );
 		}
 	}
 
@@ -293,7 +379,7 @@ class WCPR_Campaign_Manager {
 	}
 
 	private static function cancel_reserved_orders( int $product_id ): void {
-		$statuses = [ 'wcpr-reserved', 'wcpr-goal-met' ];
+		$statuses = [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ];
 		$orders   = wc_get_orders( [
 			'status'     => $statuses,
 			'limit'      => -1,
@@ -346,25 +432,56 @@ class WCPR_Campaign_Manager {
 
 	/**
 	 * Acquires a charge lock for a campaign. Returns false if already locked.
+	 *
+	 * Uses add_option() which maps to INSERT IGNORE at the DB level, making the
+	 * check-and-set atomic and safe against concurrent admin requests.
 	 */
 	public static function acquire_charge_lock( int $product_id ): bool {
-		$lock_key   = '_wcpr_campaign_charge_lock';
-		$lock_value = get_post_meta( $product_id, $lock_key, true );
-
-		if ( $lock_value ) {
-			// Lock held; consider stale after 30 minutes.
-			$lock_time = (int) explode( ':', $lock_value )[0];
-			if ( time() - $lock_time < 1800 ) {
-				return false;
-			}
-		}
-
-		update_post_meta( $product_id, $lock_key, time() . ':' . wp_generate_password( 8, false ) );
-		return true;
+		$option_key = '_wcpr_charge_lock_' . $product_id;
+		return self::acquire_timed_lock( $option_key, self::CHARGE_LOCK_TTL_SECONDS );
 	}
 
 	public static function release_charge_lock( int $product_id ): void {
-		delete_post_meta( $product_id, '_wcpr_campaign_charge_lock' );
+		delete_option( '_wcpr_charge_lock_' . $product_id );
+	}
+
+	/**
+	 * Acquire a lock stored in wp_options with a timeout.
+	 *
+	 * @param string $lock_key
+	 * @param int    $ttl_seconds
+	 * @return bool
+	 */
+	private static function acquire_timed_lock( string $lock_key, int $ttl_seconds ): bool {
+		$now = time();
+		if ( add_option( $lock_key, $now, '', 'no' ) ) {
+			return true;
+		}
+
+		$lock_time = (int) get_option( $lock_key );
+		if ( ! $lock_time ) {
+			// Corrupt/empty lock values are treated as stale so one caller can recover.
+			update_option( $lock_key, $now, 'no' );
+			return true;
+		}
+
+		if ( $now - $lock_time <= $ttl_seconds ) {
+			return false;
+		}
+
+		global $wpdb;
+		$updated = $wpdb->update(
+			$wpdb->options,
+			[ 'option_value' => (string) $now ],
+			[
+				'option_name'  => $lock_key,
+				'option_value' => (string) $lock_time,
+			],
+			[ '%s' ],
+			[ '%s', '%s' ]
+		);
+
+		return (bool) $updated;
 	}
 
 	// -------------------------------------------------------------------------
@@ -382,5 +499,33 @@ class WCPR_Campaign_Manager {
 
 	public static function get_deadline( int $product_id ): int {
 		return (int) get_post_meta( $product_id, '_wcpr_campaign_end', true );
+	}
+
+	public static function get_charge_mode( int $product_id ): string {
+		return get_post_meta( $product_id, '_wcpr_charge_mode', true ) ?: 'save_charge_later';
+	}
+
+	public static function get_charge_trigger( int $product_id ): string {
+		return get_post_meta( $product_id, '_wcpr_charge_trigger', true ) ?: 'manual';
+	}
+
+	/**
+	 * Returns orders eligible for a new charge batch.
+	 * Excludes wcpr-charge-pending to prevent double-charging if a prior batch was interrupted.
+	 *
+	 * @return WC_Order[]
+	 */
+	public static function get_chargeable_orders( int $product_id ): array {
+		return wc_get_orders( [
+			'status'     => self::CHARGEABLE_STATUSES,
+			'limit'      => -1,
+			'return'     => 'objects',
+			'meta_query' => [
+				[
+					'key'   => '_wcpr_campaign_product_id',
+					'value' => $product_id,
+				],
+			],
+		] );
 	}
 }

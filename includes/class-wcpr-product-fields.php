@@ -195,12 +195,77 @@ class WCPR_Product_Fields {
 				?>
 			</div>
 
+			<div class="options_group wcpr-reminders">
+				<?php
+				woocommerce_wp_checkbox( [
+					'id'          => '_wcpr_reminder_enabled',
+					'label'       => __( 'Enable Deadline Reminders', 'woo-conditional-preorders' ),
+					'description' => __( 'Send reminder emails to customers with active reservations before the deadline.', 'woo-conditional-preorders' ),
+					'value'       => get_post_meta( $product_id, '_wcpr_reminder_enabled', true ),
+				] );
+				?>
+				<p class="form-field _wcpr_reminder_days_field" style="display:none;">
+					<label><?php esc_html_e( 'Send reminders at (days before deadline)', 'woo-conditional-preorders' ); ?></label>
+					<br>
+					<?php
+					$reminder_days = array_map( 'absint', (array) ( get_post_meta( $product_id, '_wcpr_reminder_days', true ) ?: [ 7, 3, 1 ] ) );
+					foreach ( [ 14, 7, 3, 1 ] as $days ) :
+						?>
+						<label style="margin-right:12px;">
+							<input type="checkbox"
+								name="_wcpr_reminder_days[]"
+								value="<?php echo esc_attr( $days ); ?>"
+								<?php checked( in_array( $days, $reminder_days, true ) ); ?>
+							/>
+							<?php echo esc_html( sprintf(
+								/* translators: %d: number of days */
+								_n( '%d day', '%d days', $days, 'woo-conditional-preorders' ),
+								$days
+							) ); ?>
+						</label>
+					<?php endforeach; ?>
+					<br>
+					<span class="description"><?php esc_html_e( 'One email per customer per selected interval.', 'woo-conditional-preorders' ); ?></span>
+				</p>
+			</div>
+
+			<div class="options_group wcpr-retry">
+				<?php
+				woocommerce_wp_checkbox( [
+					'id'          => '_wcpr_retry_enabled',
+					'label'       => __( 'Enable Charge Retry', 'woo-conditional-preorders' ),
+					'description' => __( 'Automatically retry failed off-session charges on a schedule.', 'woo-conditional-preorders' ),
+					'value'       => get_post_meta( $product_id, '_wcpr_retry_enabled', true ),
+				] );
+
+				woocommerce_wp_text_input( [
+					'id'                => '_wcpr_retry_max_attempts',
+					'label'             => __( 'Max Retry Attempts', 'woo-conditional-preorders' ),
+					'description'       => __( 'Maximum number of charge attempts (including the first). Default: 3.', 'woo-conditional-preorders' ),
+					'desc_tip'          => true,
+					'type'              => 'number',
+					'custom_attributes' => [ 'min' => '1', 'step' => '1' ],
+					'value'             => get_post_meta( $product_id, '_wcpr_retry_max_attempts', true ) ?: '3',
+				] );
+
+				woocommerce_wp_text_input( [
+					'id'                => '_wcpr_retry_interval_days',
+					'label'             => __( 'Retry Interval (days)', 'woo-conditional-preorders' ),
+					'description'       => __( 'Days to wait between charge attempts. Default: 3.', 'woo-conditional-preorders' ),
+					'desc_tip'          => true,
+					'type'              => 'number',
+					'custom_attributes' => [ 'min' => '1', 'step' => '1' ],
+					'value'             => get_post_meta( $product_id, '_wcpr_retry_interval_days', true ) ?: '3',
+				] );
+				?>
+			</div>
+
 			<div class="options_group wcpr-misc">
 				<?php
 				woocommerce_wp_checkbox( [
 					'id'          => '_wcpr_allow_mixed_cart',
 					'label'       => __( 'Allow Mixed Cart', 'woo-conditional-preorders' ),
-					'description' => __( 'Allow this product to be purchased alongside non-preorder items. Not recommended.', 'woo-conditional-preorders' ),
+					'description' => __( 'Reserved for future use. Mixed carts are currently blocked because deferred preorder charging must be isolated from regular checkout items.', 'woo-conditional-preorders' ),
 					'value'       => get_post_meta( $product_id, '_wcpr_allow_mixed_cart', true ),
 				] );
 
@@ -225,7 +290,7 @@ class WCPR_Product_Fields {
 						style="width:100%;"
 					><?php echo esc_textarea( get_post_meta( $product_id, '_wcpr_terms_text', true ) ); ?></textarea>
 					<span class="description">
-						<?php esc_html_e( 'Required authorization text shown as a checkbox at checkout. Use {store_name}, {goal}, {deadline}, {amount} as placeholders.', 'woo-conditional-preorders' ); ?>
+						<?php esc_html_e( 'Required authorization text shown as a checkbox at checkout. Placeholders: {store_name}, {amount} (order total), {goal}, {deadline}.', 'woo-conditional-preorders' ); ?>
 					</span>
 				</p>
 			</div>
@@ -237,7 +302,7 @@ class WCPR_Product_Fields {
 		// phpcs:disable WordPress.Security.NonceVerification.Missing
 		// Nonce is verified by WooCommerce before woocommerce_process_product_meta fires.
 
-		$checkbox_fields = [ '_wcpr_enabled', '_wcpr_allow_mixed_cart' ];
+		$checkbox_fields = [ '_wcpr_enabled', '_wcpr_allow_mixed_cart', '_wcpr_retry_enabled', '_wcpr_reminder_enabled' ];
 		foreach ( $checkbox_fields as $key ) {
 			update_post_meta( $product_id, $key, isset( $_POST[ $key ] ) ? 'yes' : 'no' );
 		}
@@ -263,21 +328,73 @@ class WCPR_Product_Fields {
 			'_wcpr_deadline_behavior' => [ 'cancel', 'pending' ],
 		];
 		foreach ( $select_fields as $key => $allowed ) {
-			if ( isset( $_POST[ $key ] ) && in_array( $_POST[ $key ], $allowed, true ) ) {
-				update_post_meta( $product_id, $key, sanitize_key( $_POST[ $key ] ) );
+			if ( isset( $_POST[ $key ] ) ) {
+				$value = sanitize_key( wp_unslash( $_POST[ $key ] ) );
+				if ( in_array( $value, $allowed, true ) ) {
+					update_post_meta( $product_id, $key, $value );
+				}
 			}
 		}
 
-		$number_fields = [
-			'_wcpr_goal_quantity',
-			'_wcpr_goal_revenue',
-			'_wcpr_deposit_amount',
+		// Decimal fields (currency amounts).
+		if ( array_key_exists( '_wcpr_goal_revenue', $_POST ) ) {
+			$goal_revenue_raw = sanitize_text_field( wp_unslash( (string) $_POST['_wcpr_goal_revenue'] ) );
+			update_post_meta( $product_id, '_wcpr_goal_revenue', self::normalize_decimal_field( $goal_revenue_raw ) );
+		}
+
+		if ( array_key_exists( '_wcpr_deposit_amount', $_POST ) ) {
+			$deposit_amount_raw = sanitize_text_field( wp_unslash( (string) $_POST['_wcpr_deposit_amount'] ) );
+			$deposit_type = array_key_exists( '_wcpr_deposit_type', $_POST )
+				? sanitize_key( wp_unslash( (string) $_POST['_wcpr_deposit_type'] ) )
+				: (string) get_post_meta( $product_id, '_wcpr_deposit_type', true );
+			update_post_meta(
+				$product_id,
+				'_wcpr_deposit_amount',
+				self::normalize_decimal_field(
+					$deposit_amount_raw,
+					'percentage' === $deposit_type
+				)
+			);
+		}
+
+		// Integer fields — must not be stored as decimals.
+		$integer_fields = [
+			'_wcpr_goal_quantity'      => [ 'min' => 0 ],
+			'_wcpr_retry_max_attempts' => [ 'min' => 1 ],
+			'_wcpr_retry_interval_days'=> [ 'min' => 1 ],
 		];
-		foreach ( $number_fields as $key ) {
-			if ( isset( $_POST[ $key ] ) && '' !== $_POST[ $key ] ) {
-				update_post_meta( $product_id, $key, wc_format_decimal( sanitize_text_field( wp_unslash( $_POST[ $key ] ) ) ) );
+		foreach ( $integer_fields as $key => $constraints ) {
+			$min = (int) $constraints['min'];
+
+			if ( array_key_exists( $key, $_POST ) ) {
+				$value = sanitize_text_field( wp_unslash( (string) $_POST[ $key ] ) );
+				if ( '' === $value ) {
+					delete_post_meta( $product_id, $key );
+					continue;
+				}
+
+				$int_value = self::normalize_int_field( $value, $min );
+				update_post_meta( $product_id, $key, $int_value );
+				continue;
+			}
+
+			// Clear stale settings if a hidden field was omitted (e.g. when a hidden field
+			// group is not rendered by an admin form variant).
+			delete_post_meta( $product_id, $key );
+		}
+
+		// Reminder days — stored as a sorted array of ints.
+		$allowed_days = [ 1, 3, 7, 14 ];
+		$reminder_days = [];
+		if ( ! empty( $_POST['_wcpr_reminder_days'] ) && is_array( $_POST['_wcpr_reminder_days'] ) ) {
+			foreach ( array_map( 'intval', $_POST['_wcpr_reminder_days'] ) as $day ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+				if ( in_array( $day, $allowed_days, true ) ) {
+					$reminder_days[] = $day;
+				}
 			}
 		}
+		sort( $reminder_days );
+		update_post_meta( $product_id, '_wcpr_reminder_days', $reminder_days );
 
 		// Date fields — store as UTC timestamps.
 		foreach ( [ '_wcpr_campaign_start', '_wcpr_campaign_end' ] as $key ) {
@@ -292,6 +409,58 @@ class WCPR_Product_Fields {
 		}
 
 		// phpcs:enable WordPress.Security.NonceVerification.Missing
+	}
+
+	/**
+	 * Normalize an amount-like text field before storing it.
+	 *
+	 * - Non-numeric text becomes 0.
+	 * - Negative values are clamped to 0.
+	 * - For percentage fields, values above 100 are clamped to 100.
+	 *
+	 * @param string $value      Raw input value.
+	 * @param bool   $is_percent Whether this is a percentage amount.
+	 */
+	private static function normalize_decimal_field( string $value, bool $is_percent = false ): float {
+		$value = trim( $value );
+		if ( '' === $value ) {
+			return 0.0;
+		}
+
+		$normalized = wc_format_decimal( $value );
+		if ( '' === $normalized || ! is_numeric( $normalized ) ) {
+			return 0.0;
+		}
+
+		$amount = (float) $normalized;
+		if ( ! is_finite( $amount ) ) {
+			return 0.0;
+		}
+
+		$amount = max( 0.0, $amount );
+		if ( $is_percent ) {
+			$amount = min( 100.0, $amount );
+		}
+
+		return $amount;
+	}
+
+	/**
+	 * Normalize an integer-like text field before storing it.
+	 *
+	 * - Empty input is handled before calling this method.
+	 * - Negative input is clamped to the minimum.
+	 *
+	 * @param string $value
+	 * @param int    $min
+	 */
+	private static function normalize_int_field( string $value, int $min = 0 ): int {
+		$value = trim( $value );
+		if ( '' === $value ) {
+			return $min;
+		}
+
+		return max( $min, (int) $value );
 	}
 
 	// -------------------------------------------------------------------------
@@ -313,7 +482,7 @@ class WCPR_Product_Fields {
 	 * The value is treated as the site's local timezone.
 	 */
 	private static function datetime_local_to_timestamp( string $value ): int {
-		$tz = new DateTimeZone( wp_timezone_string() );
+		$tz = wp_timezone();
 		$dt = DateTime::createFromFormat( 'Y-m-d\TH:i', $value, $tz );
 		return $dt ? $dt->getTimestamp() : 0;
 	}

@@ -9,6 +9,18 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 class WCPR_Cart_Checkout {
 
+	/** Real cart total captured before we zero it for preorder carts. */
+	private static float $snapshot_total = 0.0;
+
+	/** Breakdown components captured at the same moment as $snapshot_total. */
+	private static array $snapshot_components = [];
+
+	/** Deposit amount to charge at checkout (0 when in save_charge_later mode). */
+	private static float $snapshot_deposit = 0.0;
+
+	/** Maximum age (seconds) for the reservation processing lock to avoid stale locks. */
+	private const RESERVATION_PROCESSING_TTL = 120;
+
 	public static function init(): void {
 		// Cart validation.
 		add_filter( 'woocommerce_add_to_cart_validation', [ __CLASS__, 'validate_add_to_cart' ], 10, 2 );
@@ -20,18 +32,25 @@ class WCPR_Cart_Checkout {
 		// Checkout fields.
 		add_action( 'woocommerce_checkout_after_customer_details', [ __CLASS__, 'render_checkout_terms' ] );
 		add_action( 'woocommerce_checkout_process', [ __CLASS__, 'validate_checkout_terms' ] );
+		add_action( 'woocommerce_checkout_process', [ __CLASS__, 'validate_checkout_payment_method' ] );
 
-		// Save acceptance proof and set order status.
+		// Save acceptance proof and snapshot amounts to the order at creation time.
 		add_action( 'woocommerce_checkout_create_order', [ __CLASS__, 'save_terms_to_order' ], 10, 2 );
-		// Priority 30: must run after WCPR_Payment_Manager::capture_stripe_token (priority 20)
-		// so the Stripe token meta is already written before we verify it.
-		add_action( 'woocommerce_checkout_order_processed', [ __CLASS__, 'handle_order_processed' ], 30, 1 );
+		// Priority 30: runs after WCPR_Payment_Manager::capture_stripe_token (priority 20) on
+		// woocommerce_payment_complete, so Stripe token meta is already written before we verify it.
+		add_action( 'woocommerce_payment_complete', [ __CLASS__, 'handle_order_processed' ], 30, 1 );
 
 		// Block guest checkout for preorder carts.
 		add_filter( 'woocommerce_checkout_registration_required', [ __CLASS__, 'require_registration' ] );
 
 		// Frontend campaign box.
 		add_action( 'woocommerce_before_add_to_cart_button', [ __CLASS__, 'render_campaign_box' ] );
+
+		// Force $0 checkout total so Stripe uses SetupIntent; snapshot real amounts for later charging.
+		add_filter( 'woocommerce_calculated_total', [ __CLASS__, 'zero_preorder_cart_total' ], 10, 2 );
+
+		// Stripe skips process_payment() for $0 orders unless we override this.
+		add_filter( 'woocommerce_order_needs_payment', [ __CLASS__, 'force_payment_for_preorder' ], 10, 2 );
 	}
 
 	// -------------------------------------------------------------------------
@@ -79,9 +98,8 @@ class WCPR_Cart_Checkout {
 	// -------------------------------------------------------------------------
 
 	/**
-	 * Prevents adding a preorder product alongside non-preorder items (unless
-	 * allow_mixed_cart is enabled), and prevents two different preorder campaigns
-	 * in a single cart.
+	 * Prevents adding a preorder product alongside other products, and prevents
+	 * two different preorder campaigns in a single cart.
 	 */
 	public static function validate_add_to_cart( bool $valid, int $product_id ): bool {
 		if ( ! $valid ) {
@@ -100,19 +118,10 @@ class WCPR_Cart_Checkout {
 				return false;
 			}
 
-			// If cart already has items, check for mixed-cart rule.
+			// Deferred charging snapshots and later charges are campaign-level. Mixed carts
+			// would defer or recharge regular items incorrectly, so keep preorder
+			// reservations isolated until separate immediate/deferred order handling exists.
 			if ( ! WC()->cart->is_empty() ) {
-				$allow_mixed = 'yes' === get_post_meta( $product_id, '_wcpr_allow_mixed_cart', true );
-
-				if ( ! $allow_mixed ) {
-					wc_add_notice(
-						__( 'Conditional preorder products must be checked out separately. Please remove other items from your cart before reserving this product.', 'woo-conditional-preorders' ),
-						'error'
-					);
-					return false;
-				}
-
-				// Prevent two different preorder campaigns even if mixed cart is on.
 				$existing = self::get_preorder_product_in_cart();
 				if ( $existing && $existing !== $product_id ) {
 					wc_add_notice(
@@ -121,19 +130,26 @@ class WCPR_Cart_Checkout {
 					);
 					return false;
 				}
+
+				foreach ( WC()->cart->get_cart() as $item ) {
+					if ( (int) $item['product_id'] !== $product_id ) {
+						wc_add_notice(
+							__( 'Conditional preorder products must be checked out separately. Please remove other items from your cart before reserving this product.', 'woo-conditional-preorders' ),
+							'error'
+						);
+						return false;
+					}
+				}
 			}
 		} else {
-			// Adding a normal product — block if cart already has a preorder (unless it allows mixed).
+			// Adding a normal product: block if cart already has a preorder.
 			$existing_preorder = self::get_preorder_product_in_cart();
 			if ( $existing_preorder ) {
-				$allow_mixed = 'yes' === get_post_meta( $existing_preorder, '_wcpr_allow_mixed_cart', true );
-				if ( ! $allow_mixed ) {
-					wc_add_notice(
-						__( 'Your cart contains a conditional preorder. Please complete or remove that reservation before adding regular products.', 'woo-conditional-preorders' ),
-						'error'
-					);
-					return false;
-				}
+				wc_add_notice(
+					__( 'Your cart contains a conditional preorder. Please complete or remove that reservation before adding regular products.', 'woo-conditional-preorders' ),
+					'error'
+				);
+				return false;
 			}
 		}
 
@@ -150,16 +166,11 @@ class WCPR_Cart_Checkout {
 			return;
 		}
 
-		$allow_mixed = 'yes' === get_post_meta( $preorder_product, '_wcpr_allow_mixed_cart', true );
-		if ( $allow_mixed ) {
-			return;
-		}
-
 		foreach ( WC()->cart->get_cart() as $item ) {
-			$pid = (int) ( $item['variation_id'] ?: $item['product_id'] );
-			if ( $pid !== $preorder_product && ! self::product_is_active_preorder( $pid ) ) {
+			$parent_id = (int) $item['product_id'];
+			if ( $parent_id !== $preorder_product ) {
 				wc_add_notice(
-					__( 'Your cart contains a conditional preorder and cannot include regular products. Please remove regular items to proceed.', 'woo-conditional-preorders' ),
+					__( 'Your cart contains a conditional preorder and cannot include other products. Please remove other items to proceed.', 'woo-conditional-preorders' ),
 					'error'
 				);
 				return;
@@ -225,6 +236,43 @@ class WCPR_Cart_Checkout {
 		}
 	}
 
+	public static function validate_checkout_payment_method(): void {
+		$preorder_product = self::get_preorder_product_in_cart();
+		if ( ! $preorder_product ) {
+			return;
+		}
+
+		$payment_method = isset( $_POST['payment_method'] )
+			? sanitize_key( wp_unslash( $_POST['payment_method'] ) )
+			: '';
+
+		$allowed_methods = (array) apply_filters(
+			'wcpr_supported_deferred_charge_payment_methods',
+			[
+				'woocommerce_payments',
+				'woocommerce_payments_apple_pay',
+				'woocommerce_payments_google_pay',
+				'woocommerce_payments_link',
+				'stripe',
+				'stripe_cc',
+				'stripe_payment_request',
+				'stripe_applepay',
+				'stripe_googlepay',
+			]
+		);
+
+		$allowed_methods = array_map( 'sanitize_key', $allowed_methods );
+		$is_stripe_express = 0 === strpos( $payment_method, 'stripe_' );
+		$is_woopayments    = 0 === strpos( $payment_method, 'woocommerce_payments' );
+
+		if ( ! in_array( $payment_method, $allowed_methods, true ) && ! $is_stripe_express && ! $is_woopayments ) {
+			wc_add_notice(
+				__( 'Conditional preorders require a saved card-compatible payment method so you can be charged only if the campaign succeeds.', 'woo-conditional-preorders' ),
+				'error'
+			);
+		}
+	}
+
 	/**
 	 * Saves proof of terms acceptance and payment method fields to the order.
 	 *
@@ -243,29 +291,94 @@ class WCPR_Cart_Checkout {
 		$order->update_meta_data( '_wcpr_customer_ip', sanitize_text_field( wc_get_ip_address() ) );
 		$order->update_meta_data( '_wcpr_user_agent', sanitize_text_field( isset( $_SERVER['HTTP_USER_AGENT'] ) ? wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) : '' ) );
 		$order->update_meta_data( '_wcpr_campaign_product_id', $preorder_product );
+		// _wcpr_campaign_id mirrors product_id in V1 (no separate campaigns table).
+		$order->update_meta_data( '_wcpr_campaign_id', $preorder_product );
 
 		// Store the variation ID (0 for simple products) for per-variation goal filtering.
 		if ( $preorder_variation ) {
 			$order->update_meta_data( '_wcpr_campaign_variation_id', $preorder_variation );
 		}
 
-		// Store reserved quantity/amount for campaign counting.
-		$qty    = 0;
-		$amount = 0.0;
+		// Store reserved quantity for campaign counting.
+		$qty = 0;
 		foreach ( $order->get_items() as $item ) {
 			if ( (int) $item->get_product_id() === $preorder_product ) {
-				$qty    += (int) $item->get_quantity();
-				$amount += (float) $item->get_total();
+				$qty += (int) $item->get_quantity();
 			}
 		}
 		$order->update_meta_data( '_wcpr_reserved_quantity', $qty );
-		$order->update_meta_data( '_wcpr_reserved_amount', $amount );
+
+		// For WooCommerce Blocks checkout, the cart total filter and order creation fire in
+		// separate REST API requests, so static properties are reset. Fall back to WC session.
+		if ( 0.0 === self::$snapshot_total && WC()->session ) {
+			self::$snapshot_total      = (float) WC()->session->get( 'wcpr_snapshot_total', 0.0 );
+			self::$snapshot_components = (array) WC()->session->get( 'wcpr_snapshot_components', [] );
+			self::$snapshot_deposit    = (float) WC()->session->get( 'wcpr_snapshot_deposit', 0.0 );
+			// Clear session keys now that we've consumed them.
+			WC()->session->set( 'wcpr_snapshot_total', null );
+			WC()->session->set( 'wcpr_snapshot_components', null );
+			WC()->session->set( 'wcpr_snapshot_deposit', null );
+		}
+
+		// Revenue amount: use snapshot subtotal (net of discounts) so this is non-zero even when
+		// the cart was zeroed to trigger the Stripe SetupIntent flow. Item totals from the order
+		// would be $0 in that case and would break revenue-goal progress tracking.
+		$snap_sub = self::$snapshot_components['subtotal'] ?? 0.0;
+		$snap_dis = self::$snapshot_components['discount'] ?? 0.0;
+		if ( $snap_sub > 0 ) {
+			$reserved_amount = round( max( 0.0, $snap_sub - $snap_dis ), wc_get_price_decimals() );
+		} else {
+			// Deposit mode or snapshot unavailable: cart was not zeroed, so item totals are accurate.
+			$reserved_amount = 0.0;
+			foreach ( $order->get_items() as $item ) {
+				if ( (int) $item->get_product_id() === $preorder_product ) {
+					$reserved_amount += (float) $item->get_total();
+				}
+			}
+		}
+		$order->update_meta_data( '_wcpr_reserved_amount', $reserved_amount );
+
+		// Snapshot the real future charge totals.
+		// $order->get_total() is $0 here because zero_preorder_cart_total() filtered it.
+		// Primary: exact total from the woocommerce_calculated_total snapshot.
+		// Fallback: recompute from order component properties (set from unfiltered cart values).
+		$snap_total = self::$snapshot_total > 0
+			? self::$snapshot_total
+			: (
+				(float) $order->get_subtotal()
+				+ (float) $order->get_cart_tax()
+				+ (float) $order->get_shipping_tax()
+				+ (float) $order->get_shipping_total()
+				- (float) $order->get_discount_total()
+			);
+
+		if ( $snap_total <= 0 ) {
+			WCPR_Logger::warning( sprintf(
+				'Order #%d: reserved total snapshot is zero — customer would be charged $0 if campaign succeeds.',
+				$order->get_id()
+			) );
+		}
+
+		$dp = wc_get_price_decimals();
+		$order->update_meta_data( '_wcpr_reserved_subtotal', round( self::$snapshot_components['subtotal'] ?? (float) $order->get_subtotal(), $dp ) );
+		$order->update_meta_data( '_wcpr_reserved_discount', round( self::$snapshot_components['discount'] ?? (float) $order->get_discount_total(), $dp ) );
+		$order->update_meta_data( '_wcpr_reserved_tax',      round( self::$snapshot_components['tax']      ?? (float) ( $order->get_cart_tax() + $order->get_shipping_tax() ), $dp ) );
+		$order->update_meta_data( '_wcpr_reserved_shipping', round( self::$snapshot_components['shipping'] ?? (float) $order->get_shipping_total(), $dp ) );
+		$order->update_meta_data( '_wcpr_reserved_total',    round( $snap_total, $dp ) );
+		$order->update_meta_data( '_wcpr_reserved_currency', self::$snapshot_components['currency'] ?? get_woocommerce_currency() );
+
+		// Deposit mode: record the deposit amount being charged at checkout.
+		if ( self::$snapshot_deposit > 0 ) {
+			$order->update_meta_data( '_wcpr_deposit_to_charge', round( self::$snapshot_deposit, $dp ) );
+		}
 	}
 
 	/**
-	 * After the order is processed (payment method saved), transition to Reserved.
+	 * Fires on woocommerce_payment_complete (priority 30), after capture_stripe_token
+	 * (priority 20) has written Stripe meta. Transitions the order to Preorder Reserved.
 	 */
 	public static function handle_order_processed( int $order_id ): void {
+		// Re-fetch so we see meta written by capture_stripe_token at priority 20.
 		$order = wc_get_order( $order_id );
 		if ( ! $order ) {
 			return;
@@ -276,28 +389,175 @@ class WCPR_Cart_Checkout {
 			return;
 		}
 
-		// Verify a payment token exists before marking reserved.
-		if ( ! self::order_has_verified_payment_token( $order ) ) {
-			WCPR_Logger::warning( sprintf(
-				'Order #%d contains a preorder product but no payment token found. Not marking as reserved.',
-				$order_id
-			) );
+		// Guard against duplicate/parallel requests.
+		$processing_started = (int) $order->get_meta( '_wcpr_reservation_processing_started_at' );
+		if ( $processing_started && ( time() - $processing_started ) < self::RESERVATION_PROCESSING_TTL ) {
 			return;
 		}
 
-		$order->set_status( 'wcpr-reserved' );
-		$order->add_order_note( __( 'Conditional preorder reservation created. Payment method verified and saved.', 'woo-conditional-preorders' ) );
+		// Guard: already reserved (woocommerce_payment_complete can fire more than once).
+		$already_reserved = [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ];
+		if ( in_array( $order->get_status(), $already_reserved, true ) ) {
+			return;
+		}
+
+		$order->update_meta_data( '_wcpr_reservation_processing_started_at', time() );
 		$order->save();
 
-		/**
-		 * Fires after an order is successfully marked as Preorder Reserved.
-		 *
-		 * @param int $order_id
-		 * @param int $product_id
-		 */
-		do_action( 'wcpr_order_reserved', $order_id, $product_id );
+		// Persist any gateway token attached to this order before verification.
+		// WCPR_Payment_Manager also does this after wcpr_order_reserved, but that
+		// is too late for the guard below when Stripe/WooPayments saved a WC token
+		// without exposing a payment-method ID in order meta.
+		try {
+			WCPR_Payment_Manager::store_payment_token_id( $order_id, $product_id );
+			$order = wc_get_order( $order_id );
+			if ( ! $order ) {
+				return;
+			}
 
-		WCPR_Logger::info( sprintf( 'Order #%d marked as Preorder Reserved for product #%d.', $order_id, $product_id ) );
+			// Verify a payment token exists before marking reserved.
+			if ( ! self::order_has_verified_payment_token( $order ) ) {
+				WCPR_Logger::warning( sprintf(
+					'Order #%d contains a preorder product but no payment token found. Not marking as reserved.',
+					$order_id
+				) );
+				$order->update_meta_data( '_wcpr_last_charge_error', 'missing_payment_method' );
+				$order->update_meta_data( '_wcpr_last_charge_attempt_at', time() );
+				$order->update_meta_data(
+					'_wcpr_charge_attempts',
+					( (int) $order->get_meta( '_wcpr_charge_attempts' ) ) + 1
+				);
+				$order->set_status( 'wcpr-charge-failed' );
+				$order->add_order_note( esc_html__( 'Preorder payment verification failed. No saved payment method was attached to the order.', 'woo-conditional-preorders' ) );
+				$order->save();
+				do_action( 'wcpr_send_payment_failed_email', $order );
+				return;
+			}
+
+			// For deposit mode, record what Stripe actually charged at checkout.
+			$deposit_to_charge = (float) $order->get_meta( '_wcpr_deposit_to_charge' );
+			if ( $deposit_to_charge > 0 ) {
+				$order->update_meta_data( '_wcpr_deposit_paid', $deposit_to_charge );
+			}
+
+			$order->set_status( 'wcpr-reserved' );
+			$order->add_order_note( $deposit_to_charge > 0
+				? sprintf(
+					/* translators: %s: formatted deposit amount */
+					__( 'Conditional preorder reservation created. Deposit of %s charged. Payment method saved for balance charge on campaign success.', 'woo-conditional-preorders' ),
+					wc_price( $deposit_to_charge )
+				)
+				: __( 'Conditional preorder reservation created. Payment method verified and saved.', 'woo-conditional-preorders' )
+			);
+			$order->delete_meta_data( '_wcpr_reservation_processing_started_at' );
+			$order->save();
+
+			/**
+			 * Fires after an order is successfully marked as Preorder Reserved.
+			 *
+			 * @param int $order_id
+			 * @param int $product_id
+			 */
+			do_action( 'wcpr_order_reserved', $order_id, $product_id );
+
+			WCPR_Logger::info( sprintf( 'Order #%d marked as Preorder Reserved for product #%d.', $order_id, $product_id ) );
+		} finally {
+			$current_order = wc_get_order( $order_id );
+			if ( $current_order ) {
+				$current_order->delete_meta_data( '_wcpr_reservation_processing_started_at' );
+				$current_order->save();
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// $0 cart total and reserved-amount snapshot
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Forces the cart total to $0 for preorder carts so Stripe uses the
+	 * SetupIntent / saved-card path instead of immediately charging.
+	 * Captures the real amounts in statics for use by save_terms_to_order().
+	 *
+	 * @param float   $total WooCommerce calculated cart total.
+	 * @param WC_Cart $cart
+	 * @return float  Modified total (0.0 for save-later mode, deposit amount for deposit mode).
+	 */
+	public static function zero_preorder_cart_total( float $total, WC_Cart $cart ): float {
+		$product_id = self::get_preorder_product_in_cart();
+		if ( ! $product_id ) {
+			return $total;
+		}
+
+		self::$snapshot_total      = $total;
+		self::$snapshot_components = [
+			'subtotal' => round( (float) $cart->get_subtotal(), wc_get_price_decimals() ),
+			'discount' => round( (float) $cart->get_discount_total(), wc_get_price_decimals() ),
+			'tax'      => round( (float) $cart->get_total_tax(), wc_get_price_decimals() ),
+			'shipping' => round( (float) $cart->get_shipping_total(), wc_get_price_decimals() ),
+			'currency' => get_woocommerce_currency(),
+		];
+
+		if ( 'deposit' === WCPR_Campaign_Manager::get_charge_mode( $product_id ) ) {
+			$deposit = WCPR_Payment_Manager::calculate_deposit_amount( $product_id, $total );
+			if ( $deposit > 0 ) {
+				self::$snapshot_deposit = $deposit;
+				self::persist_snapshot_to_session();
+				return round( $deposit, wc_get_price_decimals() );
+			}
+		}
+
+		self::$snapshot_deposit = 0.0;
+		self::persist_snapshot_to_session();
+		return 0.0;
+	}
+
+	/**
+	 * Writes the current snapshot statics to the WC session so the data survives
+	 * across REST API requests (WooCommerce Blocks checkout).
+	 */
+	private static function persist_snapshot_to_session(): void {
+		if ( ! WC()->session ) {
+			return;
+		}
+		WC()->session->set( 'wcpr_snapshot_total', self::$snapshot_total );
+		WC()->session->set( 'wcpr_snapshot_components', self::$snapshot_components );
+		WC()->session->set( 'wcpr_snapshot_deposit', self::$snapshot_deposit );
+	}
+
+	/**
+	 * Overrides needs_payment() to return true for preorder orders even when
+	 * their total is $0, so the payment gateway runs and verifies/saves the card.
+	 *
+	 * Only applies to orders in active reservation states — not to already-charged,
+	 * failed, or cancelled orders, which would cause issues on the order-pay page.
+	 *
+	 * @param bool     $needs_payment
+	 * @param WC_Order $order
+	 */
+	public static function force_payment_for_preorder( bool $needs_payment, WC_Order $order ): bool {
+		if ( $needs_payment || ! $order->get_meta( '_wcpr_campaign_product_id' ) ) {
+			return $needs_payment;
+		}
+
+		// Only force payment for orders that are awaiting gateway processing.
+		$terminal_statuses = [
+			'wcpr-reserved',
+			'wcpr-goal-met',
+			'wcpr-charge-pending',
+			'processing',
+			'completed',
+			'wcpr-charge-failed',
+			'wcpr-campaign-failed',
+			'wcpr-cancelled',
+			'cancelled',
+			'refunded',
+		];
+		if ( in_array( $order->get_status(), $terminal_statuses, true ) ) {
+			return $needs_payment;
+		}
+
+		return true;
 	}
 
 	// -------------------------------------------------------------------------
@@ -331,10 +591,12 @@ class WCPR_Cart_Checkout {
 				'product_id'       => $product_id,
 				'campaign_name'    => WCPR_Campaign_Manager::get_campaign_name( $product_id ),
 				'goal_quantity'    => WCPR_Campaign_Manager::get_goal_quantity( $product_id ),
+				'goal_revenue'     => WCPR_Campaign_Manager::get_goal_revenue( $product_id ),
 				'goal_type'        => WCPR_Campaign_Manager::get_goal_type( $product_id ),
 				'progress'         => WCPR_Campaign_Manager::get_progress( $product_id ),
 				'progress_percent' => WCPR_Campaign_Manager::get_progress_percent( $product_id ),
 				'deadline'         => WCPR_Campaign_Manager::get_deadline( $product_id ),
+				'campaign_state'   => WCPR_Campaign_Manager::get_campaign_state( $product_id ),
 			],
 			'woo-conditional-preorders/',
 			WCPR_PLUGIN_DIR . 'templates/'
@@ -353,29 +615,39 @@ class WCPR_Cart_Checkout {
 		if ( $order->get_meta( '_wcpr_stripe_payment_method_id' ) ) {
 			return true;
 		}
-		// Native WC Stripe meta — set by the gateway during process_payment(), before our hooks.
-		// Belt-and-suspenders fallback in case capture_stripe_token couldn't copy the value.
-		if ( $order->get_meta( '_stripe_customer_id' ) ) {
-			return true;
-		}
+		// _stripe_customer_id persists from previous orders and does not confirm a payment
+		// method was saved for THIS order, so it is not a reliable verification signal.
+		WCPR_Logger::warning( sprintf(
+			'Order #%d: no WCPR payment token or Stripe PM found — order will not be marked reserved.',
+			$order->get_id()
+		) );
 		return false;
 	}
 
 	private static function build_terms_text( int $product_id ): string {
 		$custom = get_post_meta( $product_id, '_wcpr_terms_text', true );
 
+		// {amount} resolves to the snapshot total at checkout, or the product price as fallback.
+		$snapshot = self::$snapshot_total > 0 ? self::$snapshot_total
+			: ( WC()->session ? (float) WC()->session->get( 'wcpr_snapshot_total', 0.0 ) : 0.0 );
+		$amount_value = $snapshot > 0
+			? $snapshot
+			: (float) ( ( $p = wc_get_product( $product_id ) ) ? $p->get_price() : 0 );
+		$amount_formatted = wc_price( $amount_value );
+
 		if ( ! $custom ) {
 			$custom = sprintf(
-				/* translators: 1: store name, 2: goal description, 3: formatted deadline */
-				__( 'I understand this is a conditional preorder. I authorize %1$s to verify and save my payment method today and to charge the order total if the preorder goal of %2$s is reached before %3$s. If the goal is not reached, my reservation will be cancelled and I will not be charged.', 'woo-conditional-preorders' ),
+				/* translators: 1: store name, 2: formatted order amount, 3: goal description, 4: formatted deadline */
+				__( 'I understand this is a conditional preorder. I authorize %1$s to verify and save my payment method today and to charge %2$s if the preorder goal of %3$s is reached before %4$s. If the goal is not reached, my reservation will be cancelled and I will not be charged.', 'woo-conditional-preorders' ),
 				get_bloginfo( 'name' ),
+				$amount_formatted,
 				self::format_goal_description( $product_id ),
 				self::format_deadline( $product_id )
 			);
 		} else {
 			$custom = str_replace(
-				[ '{store_name}', '{goal}', '{deadline}' ],
-				[ get_bloginfo( 'name' ), self::format_goal_description( $product_id ), self::format_deadline( $product_id ) ],
+				[ '{store_name}', '{goal}', '{deadline}', '{amount}' ],
+				[ get_bloginfo( 'name' ), self::format_goal_description( $product_id ), self::format_deadline( $product_id ), $amount_formatted ],
 				$custom
 			);
 		}
@@ -385,14 +657,28 @@ class WCPR_Cart_Checkout {
 
 	private static function format_goal_description( int $product_id ): string {
 		$goal_type = WCPR_Campaign_Manager::get_goal_type( $product_id );
+
 		if ( 'revenue' === $goal_type ) {
 			return wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) );
 		}
-		return sprintf(
+
+		$qty = WCPR_Campaign_Manager::get_goal_quantity( $product_id );
+		$qty_text = sprintf(
 			/* translators: %d: number of reservations */
-			_n( '%d reservation', '%d reservations', WCPR_Campaign_Manager::get_goal_quantity( $product_id ), 'woo-conditional-preorders' ),
-			WCPR_Campaign_Manager::get_goal_quantity( $product_id )
+			_n( '%d reservation', '%d reservations', $qty, 'woo-conditional-preorders' ),
+			$qty
 		);
+
+		if ( 'both' === $goal_type ) {
+			return sprintf(
+				/* translators: 1: quantity description, 2: formatted revenue amount */
+				__( '%1$s and %2$s', 'woo-conditional-preorders' ),
+				$qty_text,
+				wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) )
+			);
+		}
+
+		return $qty_text;
 	}
 
 	private static function format_deadline( int $product_id ): string {

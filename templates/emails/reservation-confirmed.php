@@ -41,8 +41,20 @@ $deadline   = WCPR_Campaign_Manager::get_deadline( $product_id );
 	<tr>
 		<th style="text-align:left;padding:9px;border-bottom:1px solid #eee;"><?php esc_html_e( 'Goal', 'woo-conditional-preorders' ); ?></th>
 		<td style="padding:9px;border-bottom:1px solid #eee;">
-			<?php echo esc_html( number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ) ); ?>
-			<?php esc_html_e( 'reservations', 'woo-conditional-preorders' ); ?>
+			<?php
+			$goal_type = WCPR_Campaign_Manager::get_goal_type( $product_id );
+			if ( 'revenue' === $goal_type ) {
+				echo wp_kses_post( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
+			} elseif ( 'both' === $goal_type ) {
+				echo esc_html( number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ) );
+				echo ' ' . esc_html__( 'reservations', 'woo-conditional-preorders' );
+				echo ' &amp; ';
+				echo wp_kses_post( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
+			} else {
+				echo esc_html( number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ) );
+				echo ' ' . esc_html__( 'reservations', 'woo-conditional-preorders' );
+			}
+			?>
 		</td>
 	</tr>
 	<?php if ( $deadline ) : ?>

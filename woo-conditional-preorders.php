@@ -25,7 +25,10 @@ define( 'WCPR_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WCPR_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'WCPR_AS_GROUP', 'woo-conditional-preorders' );
 
-// Declare HPOS compatibility.
+// Declare HPOS compatibility. cart_checkout_blocks is intentionally omitted:
+// the terms-acceptance checkbox and its server-side validation are wired to
+// classic-checkout hooks only; Blocks checkout support requires a Store API
+// extension and is not yet implemented.
 add_action( 'before_woocommerce_init', function () {
 	if ( class_exists( \Automattic\WooCommerce\Utilities\FeaturesUtil::class ) ) {
 		\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'custom_order_tables', __FILE__, true );
@@ -36,6 +39,12 @@ register_activation_hook( __FILE__, 'wcpr_activate' );
 register_deactivation_hook( __FILE__, 'wcpr_deactivate' );
 
 function wcpr_activate(): void {
+	// Register the My Account endpoint so it is included in the freshly-flushed
+	// rewrite rules. The plugin's init hook hasn't fired yet during activation
+	// (the plugin wasn't loaded for the current request until now), so we must
+	// call this explicitly here rather than relying on WCPR_Payment_Update::init().
+	add_rewrite_endpoint( 'wcpr-update-payment', EP_ROOT | EP_PAGES );
+
 	update_option( '_wcpr_db_version', WCPR_DB_VERSION );
 	if ( ! get_option( '_wcpr_installed_at' ) ) {
 		update_option( '_wcpr_installed_at', time() );
@@ -49,6 +58,9 @@ function wcpr_deactivate(): void {
 	if ( function_exists( 'as_unschedule_all_actions' ) ) {
 		as_unschedule_all_actions( 'wcpr_check_campaign_deadlines', [], WCPR_AS_GROUP );
 		as_unschedule_all_actions( 'wcpr_as_charge_campaign', [], WCPR_AS_GROUP );
+		as_unschedule_all_actions( 'wcpr_charge_single_order', [], WCPR_AS_GROUP );
+		as_unschedule_all_actions( 'wcpr_retry_failed_charges', [], WCPR_AS_GROUP );
+		as_unschedule_all_actions( 'wcpr_send_deadline_reminders', [], WCPR_AS_GROUP );
 	}
 }
 

@@ -7,10 +7,12 @@
  * @var int    $product_id
  * @var string $campaign_name
  * @var int    $goal_quantity
- * @var string $goal_type
- * @var array  $progress         { quantity: int, revenue: float }
+ * @var float  $goal_revenue
+ * @var string $goal_type       'quantity' | 'revenue' | 'both'
+ * @var array  $progress        { quantity: int, revenue: float }
  * @var float  $progress_percent
- * @var int    $deadline         Unix timestamp or 0
+ * @var int    $deadline        Unix timestamp or 0
+ * @var string $campaign_state  WCPR_Campaign_Manager state constant
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -27,11 +29,43 @@ if ( ! defined( 'ABSPATH' ) ) {
 		<?php if ( 'revenue' === $goal_type ) : ?>
 			<li>
 				<span class="wcpr-label"><?php esc_html_e( 'Goal:', 'woo-conditional-preorders' ); ?></span>
-				<span class="wcpr-value"><?php echo wp_kses_post( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) ); ?></span>
+				<span class="wcpr-value"><?php echo wp_kses_post( wc_price( $goal_revenue ) ); ?></span>
 			</li>
 			<li>
 				<span class="wcpr-label"><?php esc_html_e( 'Reserved:', 'woo-conditional-preorders' ); ?></span>
 				<span class="wcpr-value"><?php echo wp_kses_post( wc_price( $progress['revenue'] ) ); ?></span>
+			</li>
+		<?php elseif ( 'both' === $goal_type ) : ?>
+			<li>
+				<span class="wcpr-label"><?php esc_html_e( 'Goal:', 'woo-conditional-preorders' ); ?></span>
+				<span class="wcpr-value">
+					<?php
+					printf(
+						/* translators: 1: quantity, 2: revenue amount */
+						esc_html__( '%1$s &amp; %2$s', 'woo-conditional-preorders' ),
+						sprintf(
+							/* translators: %d: number of reservations */
+							esc_html( _n( '%d reservation', '%d reservations', $goal_quantity, 'woo-conditional-preorders' ) ),
+							(int) $goal_quantity
+						),
+						wp_kses_post( wc_price( $goal_revenue ) )
+					);
+					?>
+				</span>
+			</li>
+			<li>
+				<span class="wcpr-label"><?php esc_html_e( 'Reserved:', 'woo-conditional-preorders' ); ?></span>
+				<span class="wcpr-value">
+					<?php
+					printf(
+						/* translators: 1: current quantity, 2: goal quantity, 3: current revenue */
+						esc_html__( '%1$s of %2$s — %3$s', 'woo-conditional-preorders' ),
+						number_format_i18n( $progress['quantity'] ),
+						number_format_i18n( $goal_quantity ),
+						wp_kses_post( wc_price( $progress['revenue'] ) )
+					);
+					?>
+				</span>
 			</li>
 		<?php else : ?>
 			<li>
@@ -70,25 +104,53 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 		<li>
 			<span class="wcpr-label"><?php esc_html_e( 'Status:', 'woo-conditional-preorders' ); ?></span>
-			<span class="wcpr-value wcpr-status-active"><?php esc_html_e( 'Campaign active', 'woo-conditional-preorders' ); ?></span>
+			<?php if ( isset( $campaign_state ) && 'goal_met' === $campaign_state ) : ?>
+				<span class="wcpr-value wcpr-status-goal-met"><?php esc_html_e( 'Goal reached — campaign funded!', 'woo-conditional-preorders' ); ?></span>
+			<?php else : ?>
+				<span class="wcpr-value wcpr-status-active"><?php esc_html_e( 'Campaign active', 'woo-conditional-preorders' ); ?></span>
+			<?php endif; ?>
 		</li>
 	</ul>
 
-	<?php if ( $goal_quantity > 0 ) : ?>
+	<?php if ( $progress_percent > 0 || $goal_quantity > 0 || $goal_revenue > 0 ) : ?>
 		<div class="wcpr-progress">
 			<div class="wcpr-progress__bar">
 				<div class="wcpr-progress__fill" style="width: <?php echo esc_attr( $progress_percent ); ?>%"></div>
 			</div>
 			<p class="wcpr-progress__label">
-				<?php
-				printf(
-					/* translators: 1: current reservations, 2: goal reservations, 3: percentage */
-					esc_html__( '%1$s / %2$s reservations — %3$s%% funded', 'woo-conditional-preorders' ),
-					number_format_i18n( $progress['quantity'] ),
-					number_format_i18n( $goal_quantity ),
-					number_format_i18n( $progress_percent, 0 )
-				);
-				?>
+				<?php if ( 'revenue' === $goal_type ) : ?>
+					<?php
+					printf(
+						/* translators: 1: current revenue, 2: goal revenue, 3: percentage */
+						esc_html__( '%1$s of %2$s — %3$s%% funded', 'woo-conditional-preorders' ),
+						wp_kses_post( wc_price( $progress['revenue'] ) ),
+						wp_kses_post( wc_price( $goal_revenue ) ),
+						number_format_i18n( $progress_percent, 0 )
+					);
+					?>
+				<?php elseif ( 'both' === $goal_type ) : ?>
+					<?php
+					printf(
+						/* translators: 1: current reservations, 2: goal reservations, 3: current revenue, 4: goal revenue, 5: percentage */
+						esc_html__( '%1$s / %2$s reservations &amp; %3$s / %4$s — %5$s%% funded', 'woo-conditional-preorders' ),
+						number_format_i18n( $progress['quantity'] ),
+						number_format_i18n( $goal_quantity ),
+						wp_kses_post( wc_price( $progress['revenue'] ) ),
+						wp_kses_post( wc_price( $goal_revenue ) ),
+						number_format_i18n( $progress_percent, 0 )
+					);
+					?>
+				<?php else : ?>
+					<?php
+					printf(
+						/* translators: 1: current reservations, 2: goal reservations, 3: percentage */
+						esc_html__( '%1$s / %2$s reservations — %3$s%% funded', 'woo-conditional-preorders' ),
+						number_format_i18n( $progress['quantity'] ),
+						number_format_i18n( $goal_quantity ),
+						number_format_i18n( $progress_percent, 0 )
+					);
+					?>
+				<?php endif; ?>
 			</p>
 		</div>
 	<?php endif; ?>

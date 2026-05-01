@@ -32,6 +32,7 @@ class WCPR_Email_Reservation_Confirmed extends WC_Email {
 
 		$order = $order_id instanceof WC_Order ? $order_id : wc_get_order( $order_id );
 		if ( ! $order ) {
+			$this->restore_locale();
 			return;
 		}
 
@@ -42,9 +43,20 @@ class WCPR_Email_Reservation_Confirmed extends WC_Email {
 		$this->placeholders['{order_number}']  = $order->get_order_number();
 		$this->placeholders['{order_date}']    = wc_format_datetime( $order->get_date_created() );
 		$this->placeholders['{campaign_name}'] = WCPR_Campaign_Manager::get_campaign_name( $product_id );
-		$this->placeholders['{goal}']          = number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) );
-		$deadline                               = WCPR_Campaign_Manager::get_deadline( $product_id );
-		$this->placeholders['{deadline}']      = $deadline ? date_i18n( get_option( 'date_format' ), $deadline ) : '';
+
+		$goal_type = WCPR_Campaign_Manager::get_goal_type( $product_id );
+		if ( 'revenue' === $goal_type ) {
+			$this->placeholders['{goal}'] = strip_tags( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
+		} elseif ( 'both' === $goal_type ) {
+			$this->placeholders['{goal}'] = number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) )
+				. ' ' . __( 'reservations', 'woo-conditional-preorders' )
+				. ' & ' . strip_tags( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
+		} else {
+			$this->placeholders['{goal}'] = number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) );
+		}
+
+		$deadline                          = WCPR_Campaign_Manager::get_deadline( $product_id );
+		$this->placeholders['{deadline}']  = $deadline ? date_i18n( get_option( 'date_format' ), $deadline ) : '';
 
 		$this->recipient = $order->get_billing_email();
 

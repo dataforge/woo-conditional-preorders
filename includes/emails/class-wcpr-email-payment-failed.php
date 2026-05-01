@@ -31,6 +31,7 @@ class WCPR_Email_Payment_Failed extends WC_Email {
 
 		$order = $order_id instanceof WC_Order ? $order_id : wc_get_order( $order_id );
 		if ( ! $order ) {
+			$this->restore_locale();
 			return;
 		}
 
@@ -41,7 +42,7 @@ class WCPR_Email_Payment_Failed extends WC_Email {
 		$this->placeholders['{order_number}']  = $order->get_order_number();
 		$this->placeholders['{order_date}']    = wc_format_datetime( $order->get_date_created() );
 		$this->placeholders['{campaign_name}'] = WCPR_Campaign_Manager::get_campaign_name( $product_id );
-		$this->placeholders['{payment_url}']   = $order->get_checkout_payment_url();
+		$this->placeholders['{payment_url}']   = WCPR_Payment_Update::get_url( $order );
 
 		$this->recipient = $order->get_billing_email();
 
@@ -59,12 +60,13 @@ class WCPR_Email_Payment_Failed extends WC_Email {
 	}
 
 	public function get_content_html(): string {
+		$payment_url = $this->object ? WCPR_Payment_Update::get_url( $this->object ) : '';
 		return wc_get_template_html(
 			$this->template_html,
 			[
 				'order'         => $this->object,
 				'email_heading' => $this->get_heading(),
-				'payment_url'   => $this->object ? $this->object->get_checkout_payment_url() : '',
+				'payment_url'   => $payment_url,
 				'sent_to_admin' => false,
 				'plain_text'    => false,
 				'email'         => $this,
@@ -75,12 +77,13 @@ class WCPR_Email_Payment_Failed extends WC_Email {
 	}
 
 	public function get_content_plain(): string {
+		$payment_url = $this->object ? WCPR_Payment_Update::get_url( $this->object ) : '';
 		return wc_get_template_html(
 			$this->template_plain,
 			[
 				'order'         => $this->object,
 				'email_heading' => $this->get_heading(),
-				'payment_url'   => $this->object ? $this->object->get_checkout_payment_url() : '',
+				'payment_url'   => $payment_url,
 				'sent_to_admin' => false,
 				'plain_text'    => true,
 				'email'         => $this,
