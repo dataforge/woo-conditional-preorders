@@ -50,7 +50,7 @@ class WCPR_Admin {
 			wp_die( esc_html__( 'You do not have permission to access this page.', 'woo-conditional-preorders' ) );
 		}
 
-		$campaign_id = isset( $_GET['campaign'] ) ? absint( $_GET['campaign'] ) : 0;
+		$campaign_id = isset( $_GET['campaign'] ) ? absint( wp_unslash( $_GET['campaign'] ) ) : 0;
 
 		if ( $campaign_id ) {
 			self::render_campaign_detail( $campaign_id );
@@ -114,6 +114,35 @@ class WCPR_Admin {
 				</table>
 				<?php submit_button( __( 'Save Settings', 'woo-conditional-preorders' ) ); ?>
 			</form>
+
+			<?php self::render_plugin_updates_card(); ?>
+		</div>
+		<?php
+	}
+
+	private static function render_plugin_updates_card(): void {
+		?>
+		<div class="card" style="margin-top:2em;">
+			<h2><?php esc_html_e( 'Plugin Updates', 'woo-conditional-preorders' ); ?></h2>
+			<p>
+				<?php esc_html_e( 'Current version:', 'woo-conditional-preorders' ); ?>
+				<strong>v<?php echo esc_html( WCPR_VERSION ); ?></strong>
+				<?php if ( isset( $_GET['update_check'] ) ) : // phpcs:ignore WordPress.Security.NonceVerification.Recommended ?>
+					<?php if ( WCPR_Updater::is_update_available() ) : ?>
+						&mdash; <span style="color:#b32d2e;"><?php esc_html_e( 'Update available!', 'woo-conditional-preorders' ); ?></span>
+						<a href="<?php echo esc_url( admin_url( 'update-core.php' ) ); ?>"><?php esc_html_e( 'Go to Updates', 'woo-conditional-preorders' ); ?></a>
+					<?php else : ?>
+						&mdash; <span style="color:#00a32a;"><?php esc_html_e( 'Up to date', 'woo-conditional-preorders' ); ?></span>
+					<?php endif; ?>
+				<?php endif; ?>
+			</p>
+			<?php if ( current_user_can( 'update_plugins' ) ) : ?>
+				<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline;">
+					<input type="hidden" name="action" value="wcpr_check_updates" />
+					<?php wp_nonce_field( 'wcpr_check_updates' ); ?>
+					<button type="submit" class="button"><?php esc_html_e( 'Check for Updates', 'woo-conditional-preorders' ); ?></button>
+				</form>
+			<?php endif; ?>
 		</div>
 		<?php
 	}
@@ -226,6 +255,10 @@ class WCPR_Admin {
 			admin_url( 'admin-post.php?action=wcpr_cancel_campaign&product_id=' . $product_id . '&redirect=detail' ),
 			'wcpr_cancel_campaign_' . $product_id
 		);
+		$activate_url = wp_nonce_url(
+			admin_url( 'admin-post.php?action=wcpr_activate_campaign&product_id=' . $product_id . '&redirect=detail' ),
+			'wcpr_activate_campaign_' . $product_id
+		);
 		$export_url = wp_nonce_url(
 			admin_url( 'admin-post.php?action=wcpr_export_csv&product_id=' . $product_id ),
 			'wcpr_export_csv_' . $product_id
@@ -280,13 +313,21 @@ class WCPR_Admin {
 			</table>
 
 			<p>
-					<?php if ( in_array( $state, [ 'goal_met', 'charging' ], true ) ) : ?>
+				<?php if ( in_array( $state, [ 'goal_met', 'charging' ], true ) ) : ?>
 					<a href="<?php echo esc_url( $charge_url ); ?>"
 					   class="button button-primary"
 					   onclick="return confirm('<?php esc_attr_e( 'Charge all reserved orders now? This cannot be undone.', 'woo-conditional-preorders' ); ?>')">
 						<?php esc_html_e( 'Charge Campaign Orders', 'woo-conditional-preorders' ); ?>
 					</a>
-					&nbsp;
+				<?php endif; ?>
+				<?php if ( in_array( $state, [ 'draft' ], true ) ) : ?>
+					<?php if ( in_array( $state, [ 'goal_met', 'charging' ], true ) ) : ?>&nbsp;<?php endif; ?>
+					<a href="<?php echo esc_url( $activate_url ); ?>" class="button">
+						<?php esc_html_e( 'Activate Campaign', 'woo-conditional-preorders' ); ?>
+					</a>
+				<?php endif; ?>
+					<?php if ( in_array( $state, [ 'active', 'goal_met', 'charging', 'draft' ], true ) ) : ?>
+						<?php if ( in_array( $state, [ 'goal_met', 'charging', 'draft' ], true ) ) : ?>&nbsp;<?php endif; ?>
 					<a href="<?php echo esc_url( $cancel_url ); ?>"
 					   class="button"
 					   style="color:red;"
@@ -360,13 +401,13 @@ class WCPR_Admin {
 			wp_die( esc_html__( 'Unauthorized.', 'woo-conditional-preorders' ) );
 		}
 
-		$product_id = absint( $_GET['product_id'] ?? 0 );
+		$product_id = absint( wp_unslash( $_GET['product_id'] ?? 0 ) );
 		if ( ! $product_id ) {
 			wp_die( esc_html__( 'Invalid product.', 'woo-conditional-preorders' ) );
 		}
 		check_admin_referer( 'wcpr_charge_campaign_' . $product_id );
 
-		$redirect_to = 'detail' === sanitize_key( $_GET['redirect'] ?? '' )
+		$redirect_to = 'detail' === sanitize_key( wp_unslash( $_GET['redirect'] ?? '' ) )
 			? admin_url( 'admin.php?page=wcpr-campaigns&campaign=' . $product_id )
 			: admin_url( 'admin.php?page=wcpr-campaigns' );
 
@@ -396,39 +437,77 @@ class WCPR_Admin {
 			wp_die( esc_html__( 'Unauthorized.', 'woo-conditional-preorders' ) );
 		}
 
-		$product_id = absint( $_GET['product_id'] ?? 0 );
+		$product_id = absint( wp_unslash( $_GET['product_id'] ?? 0 ) );
 		if ( ! $product_id ) {
 			wp_die( esc_html__( 'Invalid product.', 'woo-conditional-preorders' ) );
 		}
 		check_admin_referer( 'wcpr_cancel_campaign_' . $product_id );
 
-		WCPR_Campaign_Manager::set_campaign_state( $product_id, WCPR_Campaign_Manager::STATE_CANCELLED );
-		WCPR_Cron::cancel_scheduled_campaign_charge( $product_id );
-		WCPR_Campaign_Manager::release_charge_lock( $product_id );
-
-		// Cancel all reserved/charge-pending/charge-failed orders.
-		$orders = wc_get_orders( [
-			'status'     => [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ],
-			'limit'      => -1,
-			'return'     => 'objects',
-			'meta_query' => [
-				[
-					'key'   => '_wcpr_campaign_product_id',
-					'value' => $product_id,
-				],
-			],
-		] );
-		foreach ( $orders as $order ) {
-			WCPR_Cron::cancel_scheduled_order_charge( $order->get_id() );
-			$order->set_status( 'wcpr-cancelled' );
-			$order->add_order_note( __( 'Preorder campaign cancelled by admin. Reservation cancelled.', 'woo-conditional-preorders' ) );
-			$order->save();
-			do_action( 'wcpr_reservation_cancelled_admin', $order, $product_id );
+		if ( ! WCPR_Campaign_Manager::acquire_charge_lock( $product_id ) ) {
+			wp_die( esc_html__( 'This campaign is currently charging orders. Please wait for the charge run to finish before cancelling.', 'woo-conditional-preorders' ) );
 		}
 
-		do_action( 'wcpr_campaign_cancelled_admin', $product_id );
+		$orders           = [];
+		$locked_order_ids = [];
+		$page             = 1;
+		$limit            = 100;
 
-		$redirect_to = 'detail' === sanitize_key( $_GET['redirect'] ?? '' )
+		try {
+			do {
+				$batch = wc_get_orders( [
+					'status'     => [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ],
+					'limit'      => $limit,
+					'paged'      => $page,
+					'return'     => 'objects',
+					'meta_query' => [
+						[
+							'key'   => '_wcpr_campaign_product_id',
+							'value' => $product_id,
+						],
+					],
+				] );
+
+				foreach ( $batch as $order ) {
+					if ( ! $order instanceof WC_Order ) {
+						continue;
+					}
+
+					$order_id = $order->get_id();
+					if ( ! WCPR_Payment_Manager::acquire_order_charge_lock( $order_id ) ) {
+						foreach ( $locked_order_ids as $locked_order_id ) {
+							WCPR_Payment_Manager::release_order_charge_lock( $locked_order_id );
+						}
+						WCPR_Campaign_Manager::release_charge_lock( $product_id );
+						wp_die( esc_html__( 'One or more reservation orders are currently being charged. Please wait for the charge attempt to finish before cancelling.', 'woo-conditional-preorders' ) );
+					}
+
+					$locked_order_ids[] = $order_id;
+					$orders[]           = $order;
+				}
+
+				$page++;
+			} while ( count( $batch ) === $limit );
+
+			WCPR_Campaign_Manager::set_campaign_state( $product_id, WCPR_Campaign_Manager::STATE_CANCELLED );
+			WCPR_Cron::cancel_scheduled_campaign_charge( $product_id );
+
+			foreach ( $orders as $order ) {
+				WCPR_Cron::cancel_scheduled_order_charge( $order->get_id() );
+				$order->set_status( 'wcpr-cancelled' );
+				$order->add_order_note( __( 'Preorder campaign cancelled by admin. Reservation cancelled.', 'woo-conditional-preorders' ) );
+				$order->save();
+				do_action( 'wcpr_reservation_cancelled_admin', $order, $product_id );
+			}
+
+			do_action( 'wcpr_campaign_cancelled_admin', $product_id );
+		} finally {
+			foreach ( $locked_order_ids as $locked_order_id ) {
+				WCPR_Payment_Manager::release_order_charge_lock( $locked_order_id );
+			}
+			WCPR_Campaign_Manager::release_charge_lock( $product_id );
+		}
+
+		$redirect_to = 'detail' === sanitize_key( wp_unslash( $_GET['redirect'] ?? '' ) )
 			? admin_url( 'admin.php?page=wcpr-campaigns&campaign=' . $product_id )
 			: admin_url( 'admin.php?page=wcpr-campaigns' );
 
@@ -444,7 +523,7 @@ class WCPR_Admin {
 			wp_die( esc_html__( 'Unauthorized.', 'woo-conditional-preorders' ) );
 		}
 
-		$product_id = absint( $_GET['product_id'] ?? 0 );
+		$product_id = absint( wp_unslash( $_GET['product_id'] ?? 0 ) );
 		if ( ! $product_id ) {
 			wp_die( esc_html__( 'Invalid product.', 'woo-conditional-preorders' ) );
 		}
@@ -462,6 +541,9 @@ class WCPR_Admin {
 		$start         = (int) get_post_meta( $product_id, '_wcpr_campaign_start', true );
 
 		$errors = [];
+		$redirect_to = 'detail' === sanitize_key( wp_unslash( $_GET['redirect'] ?? '' ) )
+			? admin_url( 'admin.php?page=wcpr-campaigns&campaign=' . $product_id )
+			: admin_url( 'admin.php?page=wcpr-campaigns' );
 
 		if ( 'revenue' === $goal_type && $goal_revenue <= 0 ) {
 			$errors[] = __( 'A revenue goal greater than zero is required.', 'woo-conditional-preorders' );
@@ -484,7 +566,7 @@ class WCPR_Admin {
 			wp_safe_redirect( add_query_arg( [
 				'wcpr_notice'       => 'activate_error',
 				'wcpr_notice_nonce' => wp_create_nonce( 'wcpr_notice' ),
-			], admin_url( 'admin.php?page=wcpr-campaigns' ) ) );
+			], $redirect_to ) );
 			exit;
 		}
 
@@ -493,7 +575,7 @@ class WCPR_Admin {
 		wp_safe_redirect( add_query_arg( [
 			'wcpr_notice'       => 'campaign_activated',
 			'wcpr_notice_nonce' => wp_create_nonce( 'wcpr_notice' ),
-		], admin_url( 'admin.php?page=wcpr-campaigns' ) ) );
+		], $redirect_to ) );
 		exit;
 	}
 
@@ -502,7 +584,7 @@ class WCPR_Admin {
 			wp_die( esc_html__( 'Unauthorized.', 'woo-conditional-preorders' ) );
 		}
 
-		$product_id = absint( $_GET['product_id'] ?? 0 );
+		$product_id = absint( wp_unslash( $_GET['product_id'] ?? 0 ) );
 		if ( ! $product_id ) {
 			wp_die( esc_html__( 'Invalid product.', 'woo-conditional-preorders' ) );
 		}
@@ -512,19 +594,8 @@ class WCPR_Admin {
 			wp_die( esc_html__( 'Product not found.', 'woo-conditional-preorders' ) );
 		}
 
-		// Fetch all orders for this campaign across every status.
+		// Fetch campaign orders across every status in bounded pages.
 		$all_statuses = array_keys( wc_get_order_statuses() );
-		$orders       = wc_get_orders( [
-			'status'     => $all_statuses,
-			'limit'      => -1,
-			'return'     => 'objects',
-			'meta_query' => [
-				[
-					'key'   => '_wcpr_campaign_product_id',
-					'value' => $product_id,
-				],
-			],
-		] );
 
 		$filename = sanitize_file_name(
 			'wcpr-campaign-' . $product_id . '-' . gmdate( 'Y-m-d' ) . '.csv'
@@ -534,6 +605,7 @@ class WCPR_Admin {
 		header( 'Content-Disposition: attachment; filename="' . $filename . '"' );
 		header( 'Pragma: no-cache' );
 		header( 'Expires: 0' );
+		nocache_headers();
 
 		$output = fopen( 'php://output', 'w' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 
@@ -554,40 +626,59 @@ class WCPR_Admin {
 			__( 'Transaction ID', 'woo-conditional-preorders' ),
 		] );
 
-		foreach ( $orders as $order ) {
-			$created_date  = $order->get_date_created();
-			$charge_ts     = (int) $order->get_meta( '_wcpr_last_charge_attempt_at' );
-			$last_error    = $order->get_meta( '_wcpr_last_charge_error' );
-			$order_status  = $order->get_status();
-			$deposit_paid  = $order->get_meta( '_wcpr_deposit_paid' );
+		$page  = 1;
+		$limit = 100;
+		do {
+			$orders = wc_get_orders( [
+				'status'     => $all_statuses,
+				'limit'      => $limit,
+				'paged'      => $page,
+				'return'     => 'objects',
+				'meta_query' => [
+					[
+						'key'   => '_wcpr_campaign_product_id',
+						'value' => $product_id,
+					],
+				],
+			] );
 
-			if ( 'processing' === $order_status || 'completed' === $order_status ) {
-				$charge_status = __( 'Charged', 'woo-conditional-preorders' );
-			} elseif ( $last_error ) {
-				$charge_status = $last_error;
-			} else {
-				$charge_status = '';
+			foreach ( $orders as $order ) {
+				$created_date = $order->get_date_created();
+				$charge_ts    = (int) $order->get_meta( '_wcpr_last_charge_attempt_at' );
+				$last_error   = $order->get_meta( '_wcpr_last_charge_error' );
+				$order_status = $order->get_status();
+				$deposit_paid = $order->get_meta( '_wcpr_deposit_paid' );
+
+				if ( 'processing' === $order_status || 'completed' === $order_status ) {
+					$charge_status = __( 'Charged', 'woo-conditional-preorders' );
+				} elseif ( $last_error ) {
+					$charge_status = $last_error;
+				} else {
+					$charge_status = '';
+				}
+
+				// Prefer the off-session campaign charge PI; fall back to checkout/deposit intent IDs.
+				$transaction_id = $order->get_meta( '_wcpr_charge_stripe_intent_id' )
+					?: $order->get_meta( '_wcpr_stripe_intent_id' )
+					?: $order->get_meta( '_wcpr_deposit_stripe_intent_id' );
+
+				fputcsv( $output, [
+					$order->get_id(),
+					self::escape_csv_formula( trim( $order->get_billing_first_name() . ' ' . $order->get_billing_last_name() ) ),
+					self::escape_csv_formula( $order->get_billing_email() ),
+					'' === $order->get_meta( '_wcpr_reserved_quantity' ) ? '' : absint( $order->get_meta( '_wcpr_reserved_quantity' ) ),
+					$order->get_meta( '_wcpr_reserved_amount' ),
+					$deposit_paid ?: '',
+					wc_get_order_status_name( $order_status ),
+					$created_date ? $created_date->date( 'Y-m-d H:i:s' ) : '',
+					$charge_ts ? gmdate( 'Y-m-d H:i:s', $charge_ts ) : '',
+					self::escape_csv_formula( $charge_status ),
+					self::escape_csv_formula( (string) $transaction_id ),
+				] );
 			}
 
-			// Prefer the off-session campaign charge PI; fall back to checkout/deposit intent IDs.
-			$transaction_id = $order->get_meta( '_wcpr_charge_stripe_intent_id' )
-				?: $order->get_meta( '_wcpr_stripe_intent_id' )
-				?: $order->get_meta( '_wcpr_deposit_stripe_intent_id' );
-
-			fputcsv( $output, [
-				$order->get_id(),
-				self::escape_csv_formula( trim( $order->get_billing_first_name() . ' ' . $order->get_billing_last_name() ) ),
-				self::escape_csv_formula( $order->get_billing_email() ),
-				'' === $order->get_meta( '_wcpr_reserved_quantity' ) ? '' : absint( $order->get_meta( '_wcpr_reserved_quantity' ) ),
-				$order->get_meta( '_wcpr_reserved_amount' ),
-				$deposit_paid ?: '',
-				wc_get_order_status_name( $order_status ),
-				$created_date ? $created_date->date( 'Y-m-d H:i:s' ) : '',
-				$charge_ts ? gmdate( 'Y-m-d H:i:s', $charge_ts ) : '',
-				self::escape_csv_formula( $charge_status ),
-				self::escape_csv_formula( (string) $transaction_id ),
-			] );
-		}
+			$page++;
+		} while ( count( $orders ) === $limit );
 
 		fclose( $output ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		exit;
@@ -624,7 +715,7 @@ class WCPR_Admin {
 			return;
 		}
 
-		$notice = sanitize_key( $_GET['wcpr_notice'] );
+		$notice = sanitize_key( wp_unslash( $_GET['wcpr_notice'] ) );
 
 		switch ( $notice ) {
 			case 'charge_queued':
@@ -634,8 +725,8 @@ class WCPR_Admin {
 				break;
 
 			case 'charge_complete':
-				$success = absint( $_GET['wcpr_notice_success'] ?? 0 );
-				$failed  = absint( $_GET['wcpr_notice_failed'] ?? 0 );
+				$success = absint( wp_unslash( $_GET['wcpr_notice_success'] ?? 0 ) );
+				$failed  = absint( wp_unslash( $_GET['wcpr_notice_failed'] ?? 0 ) );
 				echo '<div class="notice ' . ( $failed ? 'notice-warning' : 'notice-success' ) . ' is-dismissible"><p>' .
 					sprintf(
 						/* translators: 1: number of successes, 2: number of failures */
@@ -698,28 +789,37 @@ class WCPR_Admin {
 			return $actions;
 		}
 
-			$status         = $order->get_status();
-			$campaign_state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
-			$can_retry      = in_array(
-				$campaign_state,
-				[
-					WCPR_Campaign_Manager::STATE_ACTIVE,
-					WCPR_Campaign_Manager::STATE_GOAL_MET,
-					WCPR_Campaign_Manager::STATE_CHARGING,
-					WCPR_Campaign_Manager::STATE_FUNDED,
-				],
-				true
-			);
+		$status         = $order->get_status();
+		$campaign_state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
+		$can_retry      = in_array(
+			$campaign_state,
+			[
+				WCPR_Campaign_Manager::STATE_GOAL_MET,
+				WCPR_Campaign_Manager::STATE_CHARGING,
+				WCPR_Campaign_Manager::STATE_FUNDED,
+			],
+			true
+		);
+		$can_update_payment = in_array(
+			$campaign_state,
+			[
+				WCPR_Campaign_Manager::STATE_ACTIVE,
+				WCPR_Campaign_Manager::STATE_GOAL_MET,
+				WCPR_Campaign_Manager::STATE_CHARGING,
+				WCPR_Campaign_Manager::STATE_FUNDED,
+			],
+			true
+		);
 
-			if ( 'wcpr-charge-failed' === $status && $can_retry ) {
-				$actions['wcpr_retry_charge'] = __( 'Retry Conditional Preorder Charge', 'woo-conditional-preorders' );
-			}
+		if ( 'wcpr-charge-failed' === $status && $can_retry ) {
+			$actions['wcpr_retry_charge'] = __( 'Retry Conditional Preorder Charge', 'woo-conditional-preorders' );
+		}
 
 		if ( in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ], true ) ) {
 			$actions['wcpr_cancel_reservation'] = __( 'Cancel Conditional Preorder Reservation', 'woo-conditional-preorders' );
 		}
 
-		if ( 'wcpr-charge-failed' === $status ) {
+		if ( 'wcpr-charge-failed' === $status && $can_update_payment ) {
 			$actions['wcpr_send_payment_update_email'] = __( 'Send Payment Update Email', 'woo-conditional-preorders' );
 		}
 
@@ -727,29 +827,53 @@ class WCPR_Admin {
 	}
 
 	public static function action_retry_charge( WC_Order $order ): void {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
 		$success = WCPR_Payment_Manager::charge_order( $order );
-		if ( ! $success ) {
+		if ( $success ) {
+			$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+			if ( $product_id ) {
+				WCPR_Payment_Manager::maybe_mark_campaign_funded_if_complete( $product_id );
+			}
+		} else {
 			do_action( 'wcpr_send_payment_failed_email', $order );
 		}
 	}
 
 	public static function action_cancel_reservation( WC_Order $order ): void {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
 		$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
 		$order_id   = $order->get_id();
 
-		if ( $order_id ) {
-			WCPR_Cron::cancel_scheduled_order_charge( $order_id );
+		if ( $order_id && ! WCPR_Payment_Manager::acquire_order_charge_lock( $order_id ) ) {
+			wp_die( esc_html__( 'This reservation is currently being charged. Please wait for the charge attempt to finish before cancelling.', 'woo-conditional-preorders' ) );
 		}
 
-		$order->set_status( 'wcpr-cancelled' );
-		$order->add_order_note( __( 'Reservation manually cancelled by admin.', 'woo-conditional-preorders' ) );
-		$order->save();
-		if ( $product_id ) {
-			do_action( 'wcpr_reservation_cancelled_admin', $order, $product_id );
+		try {
+			if ( $order_id ) {
+				WCPR_Cron::cancel_scheduled_order_charge( $order_id );
+			}
+
+			$order->set_status( 'wcpr-cancelled' );
+			$order->add_order_note( __( 'Reservation manually cancelled by admin.', 'woo-conditional-preorders' ) );
+			$order->save();
+			if ( $product_id ) {
+				do_action( 'wcpr_reservation_cancelled_admin', $order, $product_id );
+			}
+		} finally {
+			if ( $order_id ) {
+				WCPR_Payment_Manager::release_order_charge_lock( $order_id );
+			}
 		}
 	}
 
 	public static function action_send_payment_update_email( WC_Order $order ): void {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
 		do_action( 'wcpr_send_payment_failed_email', $order );
 	}
 
@@ -809,7 +933,7 @@ class WCPR_Admin {
 		} elseif ( 'both' === $goal_type ) {
 			echo wp_kses_post( sprintf(
 				/* translators: 1: current qty, 2: goal qty, 3: current revenue, 4: goal revenue */
-				__( '%1$s / %2$s reservations &amp; %3$s of %4$s', 'woo-conditional-preorders' ),
+				__( '%1$s / %2$s reservations and %3$s of %4$s', 'woo-conditional-preorders' ),
 				number_format_i18n( $progress['quantity'] ),
 				number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ),
 				wc_price( $progress['revenue'] ),

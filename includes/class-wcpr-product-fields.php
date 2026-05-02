@@ -262,13 +262,6 @@ class WCPR_Product_Fields {
 
 			<div class="options_group wcpr-misc">
 				<?php
-				woocommerce_wp_checkbox( [
-					'id'          => '_wcpr_allow_mixed_cart',
-					'label'       => __( 'Allow Mixed Cart', 'woo-conditional-preorders' ),
-					'description' => __( 'Reserved for future use. Mixed carts are currently blocked because deferred preorder charging must be isolated from regular checkout items.', 'woo-conditional-preorders' ),
-					'value'       => get_post_meta( $product_id, '_wcpr_allow_mixed_cart', true ),
-				] );
-
 				woocommerce_wp_text_input( [
 					'id'          => '_wcpr_button_text',
 					'label'       => __( 'Add to Cart Button Text', 'woo-conditional-preorders' ),
@@ -290,7 +283,7 @@ class WCPR_Product_Fields {
 						style="width:100%;"
 					><?php echo esc_textarea( get_post_meta( $product_id, '_wcpr_terms_text', true ) ); ?></textarea>
 					<span class="description">
-						<?php esc_html_e( 'Required authorization text shown as a checkbox at checkout. Placeholders: {store_name}, {amount} (order total), {goal}, {deadline}.', 'woo-conditional-preorders' ); ?>
+						<?php esc_html_e( 'Required authorization text shown as a checkbox at checkout. Placeholders: {store_name}, {amount} (order total), {deposit}, {balance}, {goal}, {deadline}.', 'woo-conditional-preorders' ); ?>
 					</span>
 				</p>
 			</div>
@@ -302,7 +295,7 @@ class WCPR_Product_Fields {
 		// phpcs:disable WordPress.Security.NonceVerification.Missing
 		// Nonce is verified by WooCommerce before woocommerce_process_product_meta fires.
 
-		$checkbox_fields = [ '_wcpr_enabled', '_wcpr_allow_mixed_cart', '_wcpr_retry_enabled', '_wcpr_reminder_enabled' ];
+		$checkbox_fields = [ '_wcpr_enabled', '_wcpr_retry_enabled', '_wcpr_reminder_enabled' ];
 		foreach ( $checkbox_fields as $key ) {
 			update_post_meta( $product_id, $key, isset( $_POST[ $key ] ) ? 'yes' : 'no' );
 		}
@@ -387,7 +380,8 @@ class WCPR_Product_Fields {
 		$allowed_days = [ 1, 3, 7, 14 ];
 		$reminder_days = [];
 		if ( ! empty( $_POST['_wcpr_reminder_days'] ) && is_array( $_POST['_wcpr_reminder_days'] ) ) {
-			foreach ( array_map( 'intval', $_POST['_wcpr_reminder_days'] ) as $day ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+			$raw_days = wp_unslash( $_POST['_wcpr_reminder_days'] ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+			foreach ( array_map( 'intval', (array) $raw_days ) as $day ) {
 				if ( in_array( $day, $allowed_days, true ) ) {
 					$reminder_days[] = $day;
 				}

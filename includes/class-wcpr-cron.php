@@ -34,8 +34,7 @@ class WCPR_Cron {
 			return true;
 		}
 
-		as_schedule_single_action( time(), $hook, $args, WCPR_AS_GROUP );
-		return true;
+		return (bool) as_schedule_single_action( time(), $hook, $args, WCPR_AS_GROUP );
 	}
 
 	/**
@@ -168,7 +167,12 @@ class WCPR_Cron {
 			return;
 		}
 		$success = WCPR_Payment_Manager::charge_order( $order );
-		if ( ! $success ) {
+		if ( $success ) {
+			$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+			if ( $product_id ) {
+				WCPR_Payment_Manager::maybe_mark_campaign_funded_if_complete( $product_id );
+			}
+		} else {
 			do_action( 'wcpr_send_payment_failed_email', $order );
 		}
 	}
@@ -281,6 +285,10 @@ class WCPR_Cron {
 		$deadline_d = $deadline->setTime( 0, 0, 0 );
 		$today_d    = $current->setTime( 0, 0, 0 );
 
-		return (int) floor( ( $deadline_d->getTimestamp() - $today_d->getTimestamp() ) / DAY_IN_SECONDS );
+		if ( $deadline_d->getTimestamp() <= $today_d->getTimestamp() ) {
+			return 0;
+		}
+
+		return (int) $today_d->diff( $deadline_d )->days;
 	}
 }

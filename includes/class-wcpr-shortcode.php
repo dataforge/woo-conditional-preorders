@@ -16,10 +16,11 @@ class WCPR_Shortcode {
 	}
 
 	/**
-	 * @param array $atts Shortcode attributes.
+	 * @param mixed $atts Shortcode attributes.
 	 * @return string     HTML output.
 	 */
-	public static function render( array $atts ): string {
+	public static function render( $atts ): string {
+		$atts = is_array( $atts ) ? $atts : [];
 		$atts = shortcode_atts( [ 'product_id' => 0 ], $atts, 'wcpr_campaign' );
 
 		$product_id = absint( $atts['product_id'] );
@@ -60,6 +61,7 @@ class WCPR_Shortcode {
 				'progress_percent' => WCPR_Campaign_Manager::get_progress_percent( $product_id ),
 				'deadline'         => WCPR_Campaign_Manager::get_deadline( $product_id ),
 				'campaign_state'   => WCPR_Campaign_Manager::get_campaign_state( $product_id ),
+				'charge_mode'      => WCPR_Campaign_Manager::get_charge_mode( $product_id ),
 			],
 			'woo-conditional-preorders/',
 			WCPR_PLUGIN_DIR . 'templates/'

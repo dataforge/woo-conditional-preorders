@@ -1,10 +1,11 @@
 .wcpr-campaign-box {
-	background: #f9f7ff;
+	background: transparent;
 	border: 1px solid #c9b8e8;
 	border-left: 4px solid #7f54b3;
 	border-radius: 4px;
 	padding: 16px 20px;
 	margin: 0 0 24px;
+	color: #fff;
 }
 
 .wcpr-campaign-box__title {
@@ -13,7 +14,7 @@
 	font-weight: 600;
 	text-transform: uppercase;
 	letter-spacing: .05em;
-	color: #7f54b3;
+	color: #fff;
 }
 
 .wcpr-campaign-box__details {
@@ -35,7 +36,7 @@
 }
 
 .wcpr-status-active {
-	color: #28a745;
+	color: #fff;
 	font-weight: 600;
 }
 
@@ -61,29 +62,38 @@
 .wcpr-progress__label {
 	margin: 6px 0 0;
 	font-size: .85em;
-	color: #555;
+	color: #fff;
 }
 
 .wcpr-campaign-box__notice {
 	margin: 0;
 	font-size: .85em;
-	color: #666;
+	color: #fff;
 	font-style: italic;
 }
 
 /* Checkout terms */
-.wcpr-checkout-terms {
-	background: #fffbe6;
+.wcpr-checkout-terms,
+.wcpr-block-terms {
+	background: transparent;
 	border: 1px solid #f0d080;
 	border-radius: 4px;
 	padding: 16px 20px;
 	margin: 24px 0;
+	color: #fff;
 }
 
-.wcpr-checkout-terms h3 {
+.wcpr-checkout-terms h3,
+.wcpr-block-terms h3 {
 	margin: 0 0 12px;
+	color: #fff;
 }
 
 .wcpr-checkout-terms .form-row {
 	margin: 0;
+}
+
+.wcpr-block-terms__label,
+.wcpr-block-terms__label span {
+	color: #fff;
 }

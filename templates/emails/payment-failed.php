@@ -15,6 +15,10 @@ if ( ! defined( 'ABSPATH' ) ) {
 do_action( 'woocommerce_email_header', $email_heading, $email );
 
 $product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+$campaign_state = $product_id ? WCPR_Campaign_Manager::get_campaign_state( $product_id ) : '';
+$reserved_total = (float) ( $order->get_meta( '_wcpr_reserved_total' ) ?: $order->get_total() );
+$deposit_paid   = (float) $order->get_meta( '_wcpr_deposit_paid' );
+$balance_due    = max( 0.0, $reserved_total - $deposit_paid );
 ?>
 
 <p>
@@ -28,13 +32,23 @@ $product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
 </p>
 
 <p>
-	<?php
-	printf(
-		/* translators: campaign name */
-		esc_html__( 'The "%s" preorder campaign reached its goal — but unfortunately we were unable to process your payment.', 'woo-conditional-preorders' ),
-		esc_html( WCPR_Campaign_Manager::get_campaign_name( $product_id ) )
-	);
-	?>
+	<?php if ( WCPR_Campaign_Manager::STATE_ACTIVE === $campaign_state ) : ?>
+		<?php
+		printf(
+			/* translators: campaign name */
+			esc_html__( 'We could not verify and save your payment method for the "%s" preorder reservation.', 'woo-conditional-preorders' ),
+			esc_html( WCPR_Campaign_Manager::get_campaign_name( $product_id ) )
+		);
+		?>
+	<?php else : ?>
+		<?php
+		printf(
+			/* translators: campaign name */
+			esc_html__( 'The "%s" preorder campaign reached its goal — but unfortunately we were unable to process your payment.', 'woo-conditional-preorders' ),
+			esc_html( WCPR_Campaign_Manager::get_campaign_name( $product_id ) )
+		);
+		?>
+	<?php endif; ?>
 </p>
 
 <p>
@@ -42,7 +56,7 @@ $product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
 	#<?php echo esc_html( $order->get_order_number() ); ?>
 	&nbsp;&nbsp;
 	<strong><?php esc_html_e( 'Amount:', 'woo-conditional-preorders' ); ?></strong>
-	<?php echo wp_kses_post( $order->get_formatted_order_total() ); ?>
+	<?php echo wp_kses_post( wc_price( $balance_due > 0 ? $balance_due : $reserved_total ) ); ?>
 </p>
 
 <p>

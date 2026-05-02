@@ -18,6 +18,12 @@ class WCPR_Payment_Manager {
 	/** Cached Stripe client instance (reused within a single request). */
 	private static ?\Stripe\StripeClient $stripe_client_cache = null;
 
+	/** Pending charge batches older than this are treated as interrupted. */
+	private const STALE_CHARGE_PENDING_TTL = 3600;
+
+	/** Time-to-live for a single-order charge lock (seconds). */
+	private const ORDER_CHARGE_LOCK_TTL_SECONDS = 1800;
+
 	public static function init(): void {
 		// Capture Stripe token data after the gateway's process_payment() completes and
 		// calls payment_complete(). This fires AFTER Stripe has written customer/PM meta.
@@ -33,6 +39,7 @@ class WCPR_Payment_Manager {
 		// Refund deposit when a reservation is cancelled (campaign failed or admin).
 		add_action( 'wcpr_reservation_cancelled_campaign_failed', [ __CLASS__, 'maybe_refund_deposit' ], 10, 2 );
 		add_action( 'wcpr_reservation_cancelled_admin', [ __CLASS__, 'maybe_refund_deposit' ], 10, 2 );
+		add_action( 'wcpr_reservation_cancelled_customer', [ __CLASS__, 'maybe_refund_deposit' ], 10, 2 );
 	}
 
 	/**
@@ -86,8 +93,9 @@ class WCPR_Payment_Manager {
 			return;
 		}
 
-		// Guard against double-capture (payment_complete can fire more than once in some flows).
-		if ( $order->get_meta( '_wcpr_verification_status' ) ) {
+		// Guard against double-capture once verified, but allow an unverified order to
+		// be retried by gateways that attach token metadata later in the request.
+		if ( 'verified' === $order->get_meta( '_wcpr_verification_status' ) ) {
 			return;
 		}
 
@@ -112,7 +120,23 @@ class WCPR_Payment_Manager {
 			$order->update_meta_data( '_wcpr_stripe_intent_id', $stripe_intent_id );
 		}
 
-		$order->update_meta_data( '_wcpr_verification_status', 'verified' );
+		$order              = self::sync_order_payment_credentials( $order );
+		$stripe_customer_id = (string) $order->get_meta( '_wcpr_stripe_customer_id' );
+		$pm_id              = (string) $order->get_meta( '_wcpr_stripe_payment_method_id' );
+
+		// Mark verified only when both customer and payment method are available for
+		// future off-session charging.
+		if ( $stripe_customer_id && $pm_id ) {
+			$order->update_meta_data( '_wcpr_verification_status', 'verified' );
+		} else {
+			$order->update_meta_data( '_wcpr_verification_status', 'unverified' );
+			WCPR_Logger::warning( sprintf(
+				'Order #%d preorder checkout completed without a full Stripe verification payload (customer: %s, payment method: %s).',
+				$order_id,
+				$stripe_customer_id ? 'yes' : 'no',
+				$pm_id ? 'yes' : 'no'
+			) );
+		}
 
 		// Deposit mode: the intent ID is a PaymentIntent (pi_) for the deposit charge.
 		// Store it separately so we can issue a refund if the campaign fails.
@@ -132,12 +156,7 @@ class WCPR_Payment_Manager {
 			return;
 		}
 
-		$token = self::get_wc_payment_token_for_order( $order );
-		if ( $token ) {
-			$order->update_meta_data( '_wcpr_payment_token_id', $token->get_id() );
-			$order->update_meta_data( '_wcpr_gateway_id', $token->get_gateway_id() );
-			$order->save();
-		}
+		self::sync_order_payment_credentials( $order );
 	}
 
 	// -------------------------------------------------------------------------
@@ -158,9 +177,27 @@ class WCPR_Payment_Manager {
 			);
 		}
 
+		$status = $order->get_status();
+		if ( in_array( $status, [ 'processing', 'completed' ], true ) ) {
+			WCPR_Logger::info( sprintf(
+				'Order #%d charge skipped because it is already in %s status.',
+				$order->get_id(),
+				$status
+			) );
+			return true;
+		}
+
+		if ( in_array( $status, [ 'wcpr-cancelled', 'wcpr-campaign-failed', 'cancelled', 'refunded' ], true ) ) {
+			WCPR_Logger::info( sprintf(
+				'Order #%d charge skipped because it is in terminal status "%s".',
+				$order->get_id(),
+				$status
+			) );
+			return true;
+		}
+
 		$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
 		if ( ! in_array( $state, [
-			WCPR_Campaign_Manager::STATE_ACTIVE,
 			WCPR_Campaign_Manager::STATE_GOAL_MET,
 			WCPR_Campaign_Manager::STATE_CHARGING,
 			WCPR_Campaign_Manager::STATE_FUNDED,
@@ -173,15 +210,64 @@ class WCPR_Payment_Manager {
 			);
 		}
 
-		$status = $order->get_status();
 		if ( ! in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ], true ) ) {
+			WCPR_Logger::warning( sprintf(
+				'Order #%d charge skipped because status "%s" is not chargeable.',
+				$order->get_id(),
+				$status
+			) );
+			return false;
+		}
+
+		$order_id = $order->get_id();
+		if ( ! self::acquire_order_charge_lock( $order_id ) ) {
+			WCPR_Logger::warning( sprintf(
+				'Order #%d charge skipped because another charge attempt is already running.',
+				$order_id
+			) );
+			return true;
+		}
+
+		try {
+		$order = wc_get_order( $order_id );
+		if ( ! $order ) {
+			return false;
+		}
+
+		$status = $order->get_status();
+		if ( in_array( $status, [ 'processing', 'completed', 'wcpr-cancelled', 'wcpr-campaign-failed', 'cancelled', 'refunded' ], true ) ) {
+			WCPR_Logger::info( sprintf(
+				'Order #%d charge skipped after lock because it is now in status "%s".',
+				$order_id,
+				$status
+			) );
+			return true;
+		}
+
+		if ( ! in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ], true ) ) {
+			WCPR_Logger::warning( sprintf(
+				'Order #%d charge skipped after lock because status "%s" is not chargeable.',
+				$order_id,
+				$status
+			) );
+			return false;
+		}
+
+		$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
+		if ( ! in_array( $state, [
+			WCPR_Campaign_Manager::STATE_GOAL_MET,
+			WCPR_Campaign_Manager::STATE_CHARGING,
+			WCPR_Campaign_Manager::STATE_FUNDED,
+		], true )
+		) {
 			return self::handle_charge_failure(
 				$order,
-				'invalid_order_status',
-				__( 'This preorder order is not in a chargeable status.', 'woo-conditional-preorders' )
+				'invalid_campaign_state',
+				__( 'The campaign is no longer in a chargeable state.', 'woo-conditional-preorders' )
 			);
 		}
 
+		$order              = self::sync_order_payment_credentials( $order );
 		$stripe_customer_id = $order->get_meta( '_wcpr_stripe_customer_id' );
 		$stripe_pm_id       = $order->get_meta( '_wcpr_stripe_payment_method_id' );
 
@@ -240,8 +326,11 @@ class WCPR_Payment_Manager {
 			$order->add_order_note( __( 'Deposit payment covered the full order amount. No balance charge required.', 'woo-conditional-preorders' ) );
 			$order->update_meta_data( '_wcpr_charge_attempts', ( (int) $order->get_meta( '_wcpr_charge_attempts' ) ) + 1 );
 			$order->update_meta_data( '_wcpr_last_charge_attempt_at', time() );
+			self::mark_order_charge_succeeded( $order, $product_id );
+			self::restore_order_totals_for_final_charge( $order );
 			$order->set_status( 'processing' );
 			$order->save();
+			self::do_order_charge_succeeded_action( $order, $product_id );
 			WCPR_Logger::info( sprintf( 'Order #%d: deposit covers full amount, moving directly to processing.', $order->get_id() ) );
 			return true;
 		}
@@ -268,9 +357,7 @@ class WCPR_Payment_Manager {
 				throw new Exception( 'Stripe client unavailable.' );
 			}
 
-			// Read current attempt count before incrementing so the idempotency key is
-			// unique per attempt but stable on retries of the same attempt.
-			$attempt_number = (int) $order->get_meta( '_wcpr_charge_attempts' ) + 1;
+			$attempt = self::prepare_charge_attempt( $order );
 
 			$intent = $stripe->paymentIntents->create(
 				[
@@ -299,16 +386,19 @@ class WCPR_Payment_Manager {
 				],
 				[
 					// Prevents duplicate charges if this request is retried due to a network
-					// error. Key is per-attempt so genuine retries after failure use a new key.
-					'idempotency_key' => 'wcpr_charge_' . $order->get_id() . '_attempt_' . $attempt_number,
+					// error. Ambiguous failures preserve this key for the next retry.
+					'idempotency_key' => $attempt['key'],
 				]
 			);
 
 			// Success.
 			$order->update_meta_data( '_wcpr_last_charge_error', '' );
-			$order->update_meta_data( '_wcpr_charge_attempts', ( (int) $order->get_meta( '_wcpr_charge_attempts' ) ) + 1 );
 			$order->update_meta_data( '_wcpr_last_charge_attempt_at', time() );
+			self::clear_charge_attempt_meta( $order );
 			$order->update_meta_data( '_wcpr_charge_stripe_intent_id', $intent->id );
+			self::mark_order_charge_succeeded( $order, $product_id );
+			self::restore_order_totals_for_final_charge( $order );
+			$order->set_transaction_id( $intent->id );
 			$order->add_order_note( $deposit_paid > 0
 				? sprintf(
 					/* translators: %s: Stripe PaymentIntent ID */
@@ -323,12 +413,16 @@ class WCPR_Payment_Manager {
 			);
 			$order->set_status( 'processing' );
 			$order->save();
+			self::do_order_charge_succeeded_action( $order, $product_id );
 
 			WCPR_Logger::info( sprintf( 'Order #%d charged successfully. PI: %s', $order->get_id(), $intent->id ) );
 			return true;
 
 		} catch ( \Stripe\Exception\CardException $e ) {
 			return self::handle_charge_failure( $order, $e->getError()->code ?? 'card_error', $e->getMessage() );
+
+		} catch ( \Stripe\Exception\ApiConnectionException $e ) {
+			return self::handle_charge_failure( $order, 'stripe_connection_error', $e->getMessage(), true );
 
 		} catch ( \Stripe\Exception\ApiErrorException $e ) {
 			$code = $e->getStripeCode() ?? 'stripe_api_error';
@@ -340,15 +434,26 @@ class WCPR_Payment_Manager {
 			// so a fatal in the Stripe SDK never leaves the order stranded in charge-pending.
 			return self::handle_charge_failure( $order, 'exception', $e->getMessage() );
 		}
+		} finally {
+			self::release_order_charge_lock( $order_id );
+		}
 	}
 
-	private static function handle_charge_failure( WC_Order $order, string $code, string $message ): bool {
+	private static function handle_charge_failure( WC_Order $order, string $code, string $message, bool $preserve_idempotency = false ): bool {
 		$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
-		$attempts = (int) $order->get_meta( '_wcpr_charge_attempts' );
+		$attempts   = (int) $order->get_meta( '_wcpr_charge_attempts' );
 
-		$order->update_meta_data( '_wcpr_charge_attempts', $attempts + 1 );
+		if ( ! $order->get_meta( '_wcpr_charge_attempt_number' ) ) {
+			$order->update_meta_data( '_wcpr_charge_attempts', $attempts + 1 );
+		}
 		$order->update_meta_data( '_wcpr_last_charge_attempt_at', time() );
 		$order->update_meta_data( '_wcpr_last_charge_error', $code );
+		if ( $preserve_idempotency && $order->get_meta( '_wcpr_charge_idempotency_key' ) ) {
+			$order->update_meta_data( '_wcpr_retry_same_charge_attempt', 'yes' );
+			$order->delete_meta_data( '_wcpr_charge_pending_started_at' );
+		} else {
+			self::clear_charge_attempt_meta( $order );
+		}
 		$order->set_status( 'wcpr-charge-failed' );
 		$order->add_order_note( sprintf(
 			/* translators: 1: error code 2: error message */
@@ -386,7 +491,13 @@ class WCPR_Payment_Manager {
 			);
 		}
 
+		$attempt = self::prepare_charge_attempt( $order );
 		$request = \WCPay\Core\Server\Request\Create_And_Confirm_Intention::create();
+		foreach ( [ 'set_amount', 'set_currency_code', 'set_customer', 'set_payment_method', 'set_capture_method', 'set_off_session', 'set_payment_methods', 'set_metadata', 'send' ] as $method ) {
+			if ( ! method_exists( $request, $method ) ) {
+				throw new Exception( sprintf( 'WooPayments intent request method unavailable: %s.', $method ) );
+			}
+		}
 		$request->set_amount( $stripe_amount );
 		$request->set_currency_code( $currency );
 		$request->set_customer( $customer_id );
@@ -402,7 +513,18 @@ class WCPR_Payment_Manager {
 			'wcpr_charge'  => 'yes',
 		] );
 
-		$intent = $request->send();
+		$idempotency_filter = function ( array $headers ) use ( $attempt ): array {
+			$headers['Idempotency-Key'] = $attempt['key'];
+			return $headers;
+		};
+		add_filter( 'wcpay_api_request_headers', $idempotency_filter );
+		try {
+			$intent = $request->send();
+		} catch ( Throwable $e ) {
+			remove_filter( 'wcpay_api_request_headers', $idempotency_filter );
+			return self::handle_charge_failure( $order, 'woopayments_api_error', $e->getMessage(), true );
+		}
+		remove_filter( 'wcpay_api_request_headers', $idempotency_filter );
 		$status = method_exists( $intent, 'get_status' ) ? (string) $intent->get_status() : '';
 		if ( ! in_array( $status, [ 'succeeded', 'processing' ], true ) ) {
 			$error = method_exists( $intent, 'get_last_payment_error' ) ? (array) $intent->get_last_payment_error() : [];
@@ -415,12 +537,15 @@ class WCPR_Payment_Manager {
 
 		$intent_id = method_exists( $intent, 'get_id' ) ? (string) $intent->get_id() : '';
 		$order->update_meta_data( '_wcpr_last_charge_error', '' );
-		$order->update_meta_data( '_wcpr_charge_attempts', ( (int) $order->get_meta( '_wcpr_charge_attempts' ) ) + 1 );
 		$order->update_meta_data( '_wcpr_last_charge_attempt_at', time() );
+		self::clear_charge_attempt_meta( $order );
 		if ( $intent_id ) {
 			$order->update_meta_data( '_wcpr_charge_stripe_intent_id', $intent_id );
 			$order->set_transaction_id( $intent_id );
 		}
+		$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+		self::mark_order_charge_succeeded( $order, $product_id );
+		self::restore_order_totals_for_final_charge( $order );
 		$order->add_order_note( $deposit_paid > 0
 			? sprintf(
 				/* translators: %s: WooPayments/Stripe PaymentIntent ID */
@@ -435,9 +560,36 @@ class WCPR_Payment_Manager {
 		);
 		$order->set_status( 'processing' );
 		$order->save();
+		self::do_order_charge_succeeded_action( $order, $product_id );
 
 		WCPR_Logger::info( sprintf( 'Order #%d charged successfully via WooPayments. PI: %s', $order->get_id(), $intent_id ) );
 		return true;
+	}
+
+	private static function mark_order_charge_succeeded( WC_Order $order, int $product_id ): void {
+		$order->update_meta_data( '_wcpr_charge_succeeded', 'yes' );
+		$order->update_meta_data( '_wcpr_charge_succeeded_at', time() );
+		if ( $product_id ) {
+			$order->update_meta_data( '_wcpr_charge_succeeded_product_id', $product_id );
+		}
+	}
+
+	private static function do_order_charge_succeeded_action( WC_Order $order, int $product_id ): void {
+		if ( ! $product_id ) {
+			$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+		}
+
+		/**
+		 * Fires after a conditional preorder order has been successfully charged.
+		 *
+		 * This is intentionally separate from WooCommerce's processing/completed status
+		 * transitions so integrations can distinguish a real campaign charge from the
+		 * initial reservation/payment-method verification.
+		 *
+		 * @param WC_Order $order
+		 * @param int      $product_id Campaign product ID.
+		 */
+		do_action( 'wcpr_order_charge_succeeded', $order, $product_id );
 	}
 
 	// -------------------------------------------------------------------------
@@ -483,6 +635,7 @@ class WCPR_Payment_Manager {
 				$status = $order->get_status();
 				if ( in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met' ], true ) ) {
 					$order->set_status( 'wcpr-charge-pending' );
+					$order->update_meta_data( '_wcpr_charge_pending_started_at', time() );
 					$order->add_order_note( __( 'Preorder charge batch started. Order queued for charging.', 'woo-conditional-preorders' ) );
 					$order->save();
 				}
@@ -565,6 +718,27 @@ class WCPR_Payment_Manager {
 		return ! empty( $orders );
 	}
 
+	/**
+	 * Marks a campaign funded after single-order retries/updates finish the last open charge.
+	 */
+	public static function maybe_mark_campaign_funded_if_complete( int $product_id ): void {
+		$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
+		if ( ! in_array( $state, [ WCPR_Campaign_Manager::STATE_GOAL_MET, WCPR_Campaign_Manager::STATE_CHARGING ], true ) ) {
+			return;
+		}
+
+		if ( self::has_pending_or_failed_charge_orders( $product_id ) ) {
+			return;
+		}
+
+		if ( ! empty( WCPR_Campaign_Manager::get_chargeable_orders( $product_id ) ) ) {
+			return;
+		}
+
+		WCPR_Campaign_Manager::set_campaign_state( $product_id, WCPR_Campaign_Manager::STATE_FUNDED );
+		WCPR_Logger::info( sprintf( 'Campaign marked funded after completing outstanding charges. Product #%d.', $product_id ) );
+	}
+
 	// -------------------------------------------------------------------------
 	// Retry queue
 	// -------------------------------------------------------------------------
@@ -575,82 +749,142 @@ class WCPR_Payment_Manager {
 	 * Called every 6 hours by Action Scheduler.
 	 */
 	public static function process_retry_queue(): void {
-		$failed_orders = wc_get_orders( [
-			'status' => [ 'wcpr-charge-failed' ],
-			'limit'  => -1,
-			'return' => 'objects',
-		] );
+		self::recover_stale_charge_pending_orders();
 
-		foreach ( $failed_orders as $order ) {
-			$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
-			if ( ! $product_id ) {
-				continue;
-			}
+		$page  = 1;
+		$limit = 100;
 
-			// Only retry for funded/charging campaigns — not for cancelled or failed ones.
-			$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
-			if ( ! in_array( $state, [ WCPR_Campaign_Manager::STATE_FUNDED, WCPR_Campaign_Manager::STATE_CHARGING ], true ) ) {
-				continue;
-			}
+		do {
+			$failed_orders = wc_get_orders( [
+				'status' => [ 'wcpr-charge-failed' ],
+				'limit'  => $limit,
+				'paged'  => $page,
+				'return' => 'objects',
+			] );
 
-			if ( 'yes' !== get_post_meta( $product_id, '_wcpr_retry_enabled', true ) ) {
-				continue;
-			}
+			foreach ( $failed_orders as $order ) {
+				$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+				if ( ! $product_id ) {
+					continue;
+				}
 
-			$max_attempts    = max( 1, (int) ( get_post_meta( $product_id, '_wcpr_retry_max_attempts', true ) ?: 3 ) );
-			$interval_days   = max( 1, (int) ( get_post_meta( $product_id, '_wcpr_retry_interval_days', true ) ?: 3 ) );
-			$attempts        = (int) $order->get_meta( '_wcpr_charge_attempts' );
-			$last_attempt_at = (int) $order->get_meta( '_wcpr_last_charge_attempt_at' );
+				// Only retry for funded/charging campaigns — not for cancelled or failed ones.
+				$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
+				if ( ! in_array( $state, [ WCPR_Campaign_Manager::STATE_FUNDED, WCPR_Campaign_Manager::STATE_CHARGING ], true ) ) {
+					continue;
+				}
 
-			if ( $attempts >= $max_attempts ) {
-				continue;
-			}
+				if ( 'yes' !== get_post_meta( $product_id, '_wcpr_retry_enabled', true ) ) {
+					continue;
+				}
 
-			$next_attempt_after = $last_attempt_at + ( $interval_days * DAY_IN_SECONDS );
-			if ( time() < $next_attempt_after ) {
-				continue;
-			}
+				$max_attempts    = max( 1, (int) ( get_post_meta( $product_id, '_wcpr_retry_max_attempts', true ) ?: 3 ) );
+				$interval_days   = max( 1, (int) ( get_post_meta( $product_id, '_wcpr_retry_interval_days', true ) ?: 3 ) );
+				$attempts        = (int) $order->get_meta( '_wcpr_charge_attempts' );
+				$last_attempt_at = (int) $order->get_meta( '_wcpr_last_charge_attempt_at' );
 
-			WCPR_Logger::info( sprintf(
-				'Retrying charge for order #%d (attempt %d of %d).',
-				$order->get_id(),
-				$attempts + 1,
-				$max_attempts
-			) );
+				if ( $attempts >= $max_attempts ) {
+					continue;
+				}
 
-			$order->set_status( 'wcpr-charge-pending' );
-			$order->add_order_note( sprintf(
-				/* translators: 1: attempt number, 2: max attempts */
-				__( 'Retrying charge — attempt %1$d of %2$d.', 'woo-conditional-preorders' ),
-				$attempts + 1,
-				$max_attempts
-			) );
-			$order->save();
+				$next_attempt_after = $last_attempt_at + ( $interval_days * DAY_IN_SECONDS );
+				if ( time() < $next_attempt_after ) {
+					continue;
+				}
 
-			$success = self::charge_order( $order );
+				WCPR_Logger::info( sprintf(
+					'Retrying charge for order #%d (attempt %d of %d).',
+					$order->get_id(),
+					$attempts + 1,
+					$max_attempts
+				) );
 
-			if ( ! $success ) {
-				$new_attempts = (int) $order->get_meta( '_wcpr_charge_attempts' );
-				if ( $new_attempts >= $max_attempts ) {
-					$order->add_order_note( __( 'Maximum charge retry attempts reached. No further automatic retries will be attempted.', 'woo-conditional-preorders' ) );
-					$order->save();
+				$order->set_status( 'wcpr-charge-pending' );
+				$order->update_meta_data( '_wcpr_charge_pending_started_at', time() );
+				$order->add_order_note( sprintf(
+					/* translators: 1: attempt number, 2: max attempts */
+					__( 'Retrying charge — attempt %1$d of %2$d.', 'woo-conditional-preorders' ),
+					$attempts + 1,
+					$max_attempts
+				) );
+				$order->save();
 
-					/**
-					 * Fires when a preorder order has exhausted all charge retry attempts.
-					 *
-					 * @param WC_Order $order
-					 * @param int      $product_id
-					 */
-					do_action( 'wcpr_charge_retries_exhausted', $order, $product_id );
-					// Send a final payment failed email at exhaustion so the customer
-					// knows to update their payment method.
-					do_action( 'wcpr_send_payment_failed_email', $order );
+				$success = self::charge_order( $order );
+
+				if ( $success ) {
+					self::maybe_mark_campaign_funded_if_complete( $product_id );
 				} else {
-					// Re-send payment failed email for each failed retry.
-					do_action( 'wcpr_send_payment_failed_email', $order );
+					$new_attempts = (int) $order->get_meta( '_wcpr_charge_attempts' );
+					if ( $new_attempts >= $max_attempts ) {
+						$order->add_order_note( __( 'Maximum charge retry attempts reached. No further automatic retries will be attempted.', 'woo-conditional-preorders' ) );
+						$order->save();
+
+						/**
+						 * Fires when a preorder order has exhausted all charge retry attempts.
+						 *
+						 * @param WC_Order $order
+						 * @param int      $product_id
+						 */
+						do_action( 'wcpr_charge_retries_exhausted', $order, $product_id );
+						// Send a final payment failed email at exhaustion so the customer
+						// knows to update their payment method.
+						do_action( 'wcpr_send_payment_failed_email', $order, true );
+					} else {
+						// Re-send payment failed email for each failed retry.
+						do_action( 'wcpr_send_payment_failed_email', $order );
+					}
 				}
 			}
-		}
+
+			$page++;
+		} while ( count( $failed_orders ) === $limit );
+	}
+
+	/**
+	 * Moves old charge-pending orders back into a retryable failed state.
+	 */
+	private static function recover_stale_charge_pending_orders(): void {
+		$cutoff = time() - self::STALE_CHARGE_PENDING_TTL;
+
+		do {
+			$pending_orders = wc_get_orders( [
+				'status'     => [ 'wcpr-charge-pending' ],
+				'limit'      => 100,
+				'return'     => 'objects',
+				'meta_query' => [
+					[
+						'key'     => '_wcpr_charge_pending_started_at',
+						'value'   => $cutoff,
+						'compare' => '<',
+						'type'    => 'NUMERIC',
+					],
+				],
+			] );
+
+			foreach ( $pending_orders as $order ) {
+				$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+				if ( ! $product_id ) {
+					continue;
+				}
+
+				$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
+				if ( ! in_array( $state, [ WCPR_Campaign_Manager::STATE_GOAL_MET, WCPR_Campaign_Manager::STATE_CHARGING, WCPR_Campaign_Manager::STATE_FUNDED ], true ) ) {
+					continue;
+				}
+
+				$order->update_meta_data( '_wcpr_last_charge_error', 'stale_charge_pending' );
+				$order->update_meta_data( '_wcpr_last_charge_attempt_at', time() );
+				$order->delete_meta_data( '_wcpr_charge_pending_started_at' );
+				if ( $order->get_meta( '_wcpr_charge_idempotency_key' ) ) {
+					$order->update_meta_data( '_wcpr_retry_same_charge_attempt', 'yes' );
+				}
+				$order->set_status( 'wcpr-charge-failed' );
+				$order->add_order_note( __( 'Preorder charge was marked pending for too long and has been moved back to failed so it can be retried.', 'woo-conditional-preorders' ) );
+				$order->save();
+
+				do_action( 'wcpr_order_charge_failed', $order, $product_id, 'stale_charge_pending', 'Charge pending timeout.' );
+			}
+		} while ( count( $pending_orders ) === 100 );
 	}
 
 	// -------------------------------------------------------------------------
@@ -689,7 +923,7 @@ class WCPR_Payment_Manager {
 	}
 
 	/**
-	 * Refunds the deposit on a reservation order via Stripe.
+	 * Refunds the deposit on a reservation order via the original payment gateway.
 	 */
 	public static function refund_deposit( WC_Order $order ): bool {
 		$deposit_paid = (float) $order->get_meta( '_wcpr_deposit_paid' );
@@ -701,8 +935,9 @@ class WCPR_Payment_Manager {
 			return true; // Already refunded.
 		}
 
-		$intent_id = $order->get_meta( '_wcpr_deposit_stripe_intent_id' );
-		if ( ! $intent_id ) {
+		$gateway_id = (string) ( $order->get_meta( '_wcpr_gateway_id' ) ?: $order->get_payment_method() );
+		$intent_id  = $order->get_meta( '_wcpr_deposit_stripe_intent_id' );
+		if ( ! $intent_id && ! self::is_woopayments_gateway( $gateway_id ) ) {
 			WCPR_Logger::error( sprintf(
 				'Order #%d: cannot refund deposit — no deposit PaymentIntent ID stored.',
 				$order->get_id()
@@ -715,6 +950,44 @@ class WCPR_Payment_Manager {
 		$currency = strtolower( $order->get_meta( '_wcpr_reserved_currency' ) ?: $order->get_currency() );
 
 		try {
+			if ( self::is_woopayments_gateway( $gateway_id ) ) {
+				if ( ! function_exists( 'wc_create_refund' ) ) {
+					throw new Exception( 'WooCommerce refund API unavailable.' );
+				}
+
+				$refund = wc_create_refund( [
+					'amount'         => $deposit_paid,
+					'reason'         => __( 'Conditional preorder campaign cancelled or failed.', 'woo-conditional-preorders' ),
+					'order_id'       => $order->get_id(),
+					'refund_payment' => true,
+					'restock_items'  => false,
+				] );
+
+				if ( is_wp_error( $refund ) ) {
+					throw new Exception( $refund->get_error_message() );
+				}
+
+				$refund_id = $refund instanceof WC_Order_Refund ? $refund->get_id() : 0;
+				$order->add_order_note( sprintf(
+					/* translators: 1: formatted deposit amount, 2: WooCommerce refund ID */
+					__( 'Conditional preorder deposit refunded. Amount: %1$s. Refund ID: %2$s', 'woo-conditional-preorders' ),
+					wc_price( $deposit_paid ),
+					$refund_id ? esc_html( (string) $refund_id ) : esc_html__( 'unknown', 'woo-conditional-preorders' )
+				) );
+				$order->update_meta_data( '_wcpr_deposit_refunded', 'yes' );
+				if ( $refund_id ) {
+					$order->update_meta_data( '_wcpr_deposit_refund_id', $refund_id );
+				}
+				$order->save();
+
+				WCPR_Logger::info( sprintf(
+					'Order #%d deposit refunded via WooCommerce refund API. Refund ID: %s',
+					$order->get_id(),
+					$refund_id ?: 'unknown'
+				) );
+				return true;
+			}
+
 			$stripe = self::get_stripe_client();
 			if ( ! $stripe ) {
 				throw new Exception( 'Stripe client unavailable.' );
@@ -788,6 +1061,161 @@ class WCPR_Payment_Manager {
 	// Private helpers
 	// -------------------------------------------------------------------------
 
+	public static function acquire_order_charge_lock( int $order_id ): bool {
+		if ( $order_id <= 0 ) {
+			return false;
+		}
+
+		return self::acquire_timed_option_lock( '_wcpr_order_charge_lock_' . $order_id, self::ORDER_CHARGE_LOCK_TTL_SECONDS );
+	}
+
+	public static function release_order_charge_lock( int $order_id ): void {
+		if ( $order_id <= 0 ) {
+			return;
+		}
+
+		delete_option( '_wcpr_order_charge_lock_' . $order_id );
+	}
+
+	private static function acquire_timed_option_lock( string $lock_key, int $ttl_seconds ): bool {
+		$now = time();
+		if ( add_option( $lock_key, $now, '', 'no' ) ) {
+			return true;
+		}
+
+		$lock_time = (int) get_option( $lock_key );
+		if ( ! $lock_time ) {
+			update_option( $lock_key, $now, 'no' );
+			return true;
+		}
+
+		if ( $now - $lock_time <= $ttl_seconds ) {
+			return false;
+		}
+
+		global $wpdb;
+		$updated = $wpdb->update(
+			$wpdb->options,
+			[ 'option_value' => (string) $now ],
+			[
+				'option_name'  => $lock_key,
+				'option_value' => (string) $lock_time,
+			],
+			[ '%s' ],
+			[ '%s', '%s' ]
+		);
+
+		return (bool) $updated;
+	}
+
+	/**
+	 * Starts or resumes a gateway charge attempt and returns its stable idempotency key.
+	 *
+	 * The attempt count is incremented before the remote request is sent so a process
+	 * crash after a successful gateway call cannot make the next retry reuse a fresh
+	 * key and accidentally create a second charge.
+	 *
+	 * @return array{number:int,key:string}
+	 */
+	private static function prepare_charge_attempt( WC_Order $order ): array {
+		$existing_key    = (string) $order->get_meta( '_wcpr_charge_idempotency_key' );
+		$attempt_number  = (int) $order->get_meta( '_wcpr_charge_attempt_number' );
+		$retry_same_key  = 'yes' === $order->get_meta( '_wcpr_retry_same_charge_attempt' );
+
+		if ( $retry_same_key && $existing_key && $attempt_number > 0 ) {
+			$order->update_meta_data( '_wcpr_charge_pending_started_at', time() );
+			$order->save();
+			return [
+				'number' => $attempt_number,
+				'key'    => $existing_key,
+			];
+		}
+
+		$attempt_number = (int) $order->get_meta( '_wcpr_charge_attempts' ) + 1;
+		$key            = 'wcpr_charge_' . $order->get_id() . '_' . wp_generate_uuid4();
+
+		$order->update_meta_data( '_wcpr_charge_attempts', $attempt_number );
+		$order->update_meta_data( '_wcpr_charge_attempt_number', $attempt_number );
+		$order->update_meta_data( '_wcpr_charge_idempotency_key', $key );
+		$order->update_meta_data( '_wcpr_retry_same_charge_attempt', 'no' );
+		$order->update_meta_data( '_wcpr_last_charge_attempt_at', time() );
+		$order->update_meta_data( '_wcpr_charge_pending_started_at', time() );
+		$order->save();
+
+		return [
+			'number' => $attempt_number,
+			'key'    => $key,
+		];
+	}
+
+	private static function clear_charge_attempt_meta( WC_Order $order ): void {
+		$order->delete_meta_data( '_wcpr_charge_pending_started_at' );
+		$order->delete_meta_data( '_wcpr_charge_attempt_number' );
+		$order->delete_meta_data( '_wcpr_charge_idempotency_key' );
+		$order->delete_meta_data( '_wcpr_retry_same_charge_attempt' );
+	}
+
+	/**
+	 * Normalizes gateway/token metadata into WCPR's charge keys.
+	 */
+	public static function sync_order_payment_credentials( WC_Order $order ): WC_Order {
+		$gateway_id = (string) ( $order->get_meta( '_wcpr_gateway_id' ) ?: $order->get_payment_method() );
+		$token      = self::get_wc_payment_token_for_order( $order );
+
+		if ( $token ) {
+			$order->update_meta_data( '_wcpr_payment_token_id', $token->get_id() );
+			$order->update_meta_data( '_wcpr_gateway_id', $token->get_gateway_id() );
+			$gateway_id = $token->get_gateway_id();
+		} elseif ( $gateway_id ) {
+			$order->update_meta_data( '_wcpr_gateway_id', $gateway_id );
+		}
+
+		$stripe_customer_id = (string) ( $order->get_meta( '_wcpr_stripe_customer_id' ) ?: $order->get_meta( '_stripe_customer_id' ) );
+		$payment_method_id  = (string) ( $order->get_meta( '_wcpr_stripe_payment_method_id' ) ?: self::get_stripe_pm_id_from_order( $order ) );
+
+		if ( self::is_woopayments_gateway( $gateway_id ) ) {
+			$wcpay_customer_id     = self::get_woopayments_customer_id_from_order( $order );
+			$wcpay_payment_method = self::get_woopayments_payment_method_id_from_order( $order );
+
+			if ( ! $stripe_customer_id && $wcpay_customer_id ) {
+				$stripe_customer_id = $wcpay_customer_id;
+			}
+			if ( ! $payment_method_id && $wcpay_payment_method ) {
+				$payment_method_id = $wcpay_payment_method;
+			}
+		}
+
+		if ( ! $payment_method_id && $token && method_exists( $token, 'get_token' ) ) {
+			$payment_method_id = (string) $token->get_token();
+		}
+
+		if ( $stripe_customer_id ) {
+			$order->update_meta_data( '_wcpr_stripe_customer_id', $stripe_customer_id );
+			if ( ! $order->get_meta( '_stripe_customer_id' ) ) {
+				$order->update_meta_data( '_stripe_customer_id', $stripe_customer_id );
+			}
+		}
+
+		if ( $payment_method_id ) {
+			$order->update_meta_data( '_wcpr_stripe_payment_method_id', $payment_method_id );
+			if ( ! $order->get_meta( '_payment_method_id' ) ) {
+				$order->update_meta_data( '_payment_method_id', $payment_method_id );
+			}
+		}
+
+		$order->save();
+		$refetched = wc_get_order( $order->get_id() );
+		return $refetched instanceof WC_Order ? $refetched : $order;
+	}
+
+	public static function order_has_charge_credentials( WC_Order $order ): bool {
+		$order = self::sync_order_payment_credentials( $order );
+		$payment_method_id = (string) $order->get_meta( '_wcpr_stripe_payment_method_id' );
+
+		return (bool) $order->get_meta( '_wcpr_stripe_customer_id' )
+			&& self::is_supported_saved_payment_method_id( $payment_method_id );
+	}
+
 	/**
 	 * Returns the Stripe publishable key from the WooCommerce Stripe gateway settings.
 	 */
@@ -855,8 +1283,7 @@ class WCPR_Payment_Manager {
 	}
 
 	/**
-	 * Retrieves the most recent WC payment token for the order's customer
-	 * from the Stripe gateway.
+	 * Retrieves a supported WC payment token explicitly attached to this order.
 	 */
 	private static function get_wc_payment_token_for_order( WC_Order $order ): ?WC_Payment_Token {
 		// Prefer payment token(s) explicitly attached to this order so we don't
@@ -871,23 +1298,18 @@ class WCPR_Payment_Manager {
 			}
 		}
 
-		// Fall back to customer-level tokens for checkout setups that do not store
-		// the token on the order object yet still support reuse via tokenized PM.
-		$customer_id = (int) $order->get_customer_id();
-		if ( $customer_id ) {
-			$customer_tokens = WC_Payment_Tokens::get_customer_tokens( $customer_id );
-			foreach ( $customer_tokens as $token ) {
-				if ( $token instanceof WC_Payment_Token && self::is_supported_saved_payment_gateway( $token->get_gateway_id() ) ) {
-					return $token;
-				}
-			}
-		}
-
 		return null;
 	}
 
 	private static function is_supported_saved_payment_gateway( string $gateway_id ): bool {
-		return 'stripe' === $gateway_id || self::is_woopayments_gateway( $gateway_id );
+		return 'stripe' === $gateway_id
+			|| 0 === strpos( $gateway_id, 'stripe_' )
+			|| self::is_woopayments_gateway( $gateway_id );
+	}
+
+	private static function is_supported_saved_payment_method_id( string $payment_method_id ): bool {
+		// Deferred campaign charges are created as card PaymentIntents/SetupIntents.
+		return 0 === strpos( $payment_method_id, 'pm_' );
 	}
 
 	private static function is_woopayments_gateway( string $gateway_id ): bool {
@@ -903,6 +1325,178 @@ class WCPR_Payment_Manager {
 		}
 
 		return 'card';
+	}
+
+	private static function get_woopayments_order_service() {
+		if ( ! class_exists( 'WC_Payments' ) || ! method_exists( 'WC_Payments', 'get_order_service' ) ) {
+			return null;
+		}
+
+		try {
+			return WC_Payments::get_order_service();
+		} catch ( Throwable $e ) {
+			WCPR_Logger::warning( sprintf( 'WooPayments order service unavailable: %s', $e->getMessage() ) );
+			return null;
+		}
+	}
+
+	private static function get_woopayments_customer_id_from_order( WC_Order $order ): string {
+		$order_service = self::get_woopayments_order_service();
+		if ( ! $order_service || ! method_exists( $order_service, 'get_customer_id_for_order' ) ) {
+			return '';
+		}
+
+		return (string) $order_service->get_customer_id_for_order( $order );
+	}
+
+	private static function get_woopayments_payment_method_id_from_order( WC_Order $order ): string {
+		$order_service = self::get_woopayments_order_service();
+		if ( ! $order_service || ! method_exists( $order_service, 'get_payment_method_id_for_order' ) ) {
+			return '';
+		}
+
+		return (string) $order_service->get_payment_method_id_for_order( $order );
+	}
+
+	private static function restore_order_totals_for_final_charge( WC_Order $order ): void {
+		$reserved_total_raw = $order->get_meta( '_wcpr_reserved_total' );
+		if ( '' === $reserved_total_raw || ! is_numeric( $reserved_total_raw ) ) {
+			return;
+		}
+
+		$dp             = wc_get_price_decimals();
+		$reserved_total = round( max( 0.0, (float) $reserved_total_raw ), $dp );
+		if ( $reserved_total <= 0 ) {
+			return;
+		}
+
+		$reserved_subtotal     = round( self::get_numeric_order_meta( $order, '_wcpr_reserved_subtotal', (float) $order->get_subtotal() ), $dp );
+		$reserved_discount     = round( self::get_numeric_order_meta( $order, '_wcpr_reserved_discount', (float) $order->get_discount_total() ), $dp );
+		$reserved_shipping     = round( self::get_numeric_order_meta( $order, '_wcpr_reserved_shipping', (float) $order->get_shipping_total() ), $dp );
+		$reserved_tax          = round( self::get_numeric_order_meta( $order, '_wcpr_reserved_tax', (float) ( $order->get_cart_tax() + $order->get_shipping_tax() ) ), $dp );
+		$reserved_cart_tax     = $order->get_meta( '_wcpr_reserved_cart_tax' );
+		$reserved_shipping_tax = $order->get_meta( '_wcpr_reserved_shipping_tax' );
+
+		if ( '' === $reserved_cart_tax && '' === $reserved_shipping_tax ) {
+			$reserved_cart_tax     = $reserved_tax;
+			$reserved_shipping_tax = 0.0;
+		} else {
+			$reserved_cart_tax     = is_numeric( $reserved_cart_tax ) ? (float) $reserved_cart_tax : 0.0;
+			$reserved_shipping_tax = is_numeric( $reserved_shipping_tax ) ? (float) $reserved_shipping_tax : 0.0;
+		}
+
+		$reserved_cart_tax     = round( max( 0.0, (float) $reserved_cart_tax ), $dp );
+		$reserved_shipping_tax = round( max( 0.0, (float) $reserved_shipping_tax ), $dp );
+		$reserved_line_total   = round( max( 0.0, $reserved_subtotal - $reserved_discount ), $dp );
+
+		$line_items = array_values( $order->get_items( 'line_item' ) );
+		if ( $line_items ) {
+			$weights = [];
+			$basis   = 0.0;
+			foreach ( $line_items as $item ) {
+				$item_subtotal = max( 0.0, (float) $item->get_subtotal() );
+				$basis        += $item_subtotal;
+				$weights[]     = $item_subtotal;
+			}
+
+			if ( $basis <= 0 ) {
+				$weights = [];
+				foreach ( $line_items as $item ) {
+					$weights[] = max( 1, (int) $item->get_quantity() );
+				}
+			}
+
+			$subtotal_allocations = self::allocate_amount( $reserved_subtotal, $weights, $dp );
+			$total_allocations    = self::allocate_amount( $reserved_line_total, $weights, $dp );
+			$tax_allocations      = self::allocate_amount( $reserved_cart_tax, $weights, $dp );
+
+			foreach ( $line_items as $index => $item ) {
+				if ( method_exists( $item, 'set_subtotal' ) ) {
+					$item->set_subtotal( $subtotal_allocations[ $index ] ?? 0.0 );
+				}
+				if ( method_exists( $item, 'set_total' ) ) {
+					$item->set_total( $total_allocations[ $index ] ?? 0.0 );
+				}
+				if ( method_exists( $item, 'set_subtotal_tax' ) ) {
+					$item->set_subtotal_tax( $tax_allocations[ $index ] ?? 0.0 );
+				}
+				if ( method_exists( $item, 'set_total_tax' ) ) {
+					$item->set_total_tax( $tax_allocations[ $index ] ?? 0.0 );
+				}
+				$item->save();
+			}
+		}
+
+		$shipping_items = array_values( $order->get_items( 'shipping' ) );
+		if ( $shipping_items ) {
+			$weights = array_fill( 0, count( $shipping_items ), 1 );
+			$shipping_allocations     = self::allocate_amount( $reserved_shipping, $weights, $dp );
+			$shipping_tax_allocations = self::allocate_amount( $reserved_shipping_tax, $weights, $dp );
+
+			foreach ( $shipping_items as $index => $item ) {
+				if ( method_exists( $item, 'set_total' ) ) {
+					$item->set_total( $shipping_allocations[ $index ] ?? 0.0 );
+				}
+				if ( method_exists( $item, 'set_total_tax' ) ) {
+					$item->set_total_tax( $shipping_tax_allocations[ $index ] ?? 0.0 );
+				}
+				$item->save();
+			}
+		}
+
+		$order->set_discount_total( max( 0.0, $reserved_discount ) );
+		$order->set_shipping_total( max( 0.0, $reserved_shipping ) );
+		$order->set_cart_tax( max( 0.0, $reserved_cart_tax ) );
+		$order->set_shipping_tax( max( 0.0, $reserved_shipping_tax ) );
+		$order->set_total( $reserved_total );
+		$order->update_meta_data( '_wcpr_order_total_restored_at', time() );
+		$order->add_order_note( sprintf(
+			/* translators: %s: formatted reserved total */
+			__( 'Conditional preorder order total restored to reserved total: %s', 'woo-conditional-preorders' ),
+			wc_price( $reserved_total, [ 'currency' => $order->get_currency() ] )
+		) );
+	}
+
+	private static function get_numeric_order_meta( WC_Order $order, string $key, float $fallback = 0.0 ): float {
+		$value = $order->get_meta( $key );
+		if ( '' === $value || ! is_numeric( $value ) ) {
+			return $fallback;
+		}
+
+		return (float) $value;
+	}
+
+	private static function allocate_amount( float $amount, array $weights, int $decimals ): array {
+		$count = count( $weights );
+		if ( ! $count ) {
+			return [];
+		}
+
+		$amount = round( max( 0.0, $amount ), $decimals );
+		if ( 1 === $count ) {
+			return [ $amount ];
+		}
+
+		$weight_total = array_sum( array_map( 'floatval', $weights ) );
+		if ( $weight_total <= 0 ) {
+			$weights      = array_fill( 0, $count, 1 );
+			$weight_total = (float) $count;
+		}
+
+		$allocated = [];
+		$remaining = $amount;
+		for ( $i = 0; $i < $count; $i++ ) {
+			if ( $i === $count - 1 ) {
+				$allocated[] = round( $remaining, $decimals );
+				break;
+			}
+
+			$share       = round( $amount * ( (float) $weights[ $i ] / $weight_total ), $decimals );
+			$allocated[] = $share;
+			$remaining   = round( $remaining - $share, $decimals );
+		}
+
+		return $allocated;
 	}
 
 	/**

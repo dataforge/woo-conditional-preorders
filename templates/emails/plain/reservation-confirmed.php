@@ -13,6 +13,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 $product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
 $deadline   = WCPR_Campaign_Manager::get_deadline( $product_id );
+$reserved_total = (float) ( $order->get_meta( '_wcpr_reserved_total' ) ?: $order->get_total() );
+$deposit_paid   = (float) $order->get_meta( '_wcpr_deposit_paid' );
+$balance_due    = max( 0.0, $reserved_total - $deposit_paid );
 
 echo esc_html( $email_heading ) . "\n\n";
 
@@ -22,7 +25,16 @@ printf(
 	$order->get_billing_first_name()
 );
 
-echo esc_html__( 'Your conditional preorder reservation has been confirmed. Your payment method has been verified and saved, but you will not be charged today.', 'woo-conditional-preorders' ) . "\n\n";
+if ( $deposit_paid > 0 ) {
+	printf(
+		/* translators: 1: formatted deposit amount, 2: formatted balance amount */
+		esc_html__( 'Your conditional preorder reservation has been confirmed. A deposit of %1$s was charged today and your payment method has been saved for the remaining balance of %2$s if the campaign succeeds.', 'woo-conditional-preorders' ) . "\n\n",
+		strip_tags( wc_price( $deposit_paid ) ),
+		strip_tags( wc_price( $balance_due ) )
+	);
+} else {
+	echo esc_html__( 'Your conditional preorder reservation has been confirmed. Your payment method has been verified and saved, but you will not be charged today.', 'woo-conditional-preorders' ) . "\n\n";
+}
 
 $goal_type     = WCPR_Campaign_Manager::get_goal_type( $product_id );
 $goal_quantity = WCPR_Campaign_Manager::get_goal_quantity( $product_id );
@@ -63,7 +75,24 @@ printf(
 	$order->get_order_number()
 );
 
-echo esc_html__( 'If the campaign reaches its goal, you will be charged the full amount. If not, your reservation will be cancelled at no charge.', 'woo-conditional-preorders' ) . "\n\n";
+printf(
+	esc_html__( 'Reserved total: %s', 'woo-conditional-preorders' ) . "\n",
+	strip_tags( wc_price( $reserved_total ) )
+);
+
+if ( $deposit_paid > 0 ) {
+	printf(
+		esc_html__( 'Deposit paid: %s', 'woo-conditional-preorders' ) . "\n",
+		strip_tags( wc_price( $deposit_paid ) )
+	);
+	printf(
+		esc_html__( 'Balance if funded: %s', 'woo-conditional-preorders' ) . "\n\n",
+		strip_tags( wc_price( $balance_due ) )
+	);
+	echo esc_html__( 'If the campaign reaches its goal, you will be charged the remaining balance. If not, your reservation will be cancelled and your deposit will be refunded.', 'woo-conditional-preorders' ) . "\n\n";
+} else {
+	echo "\n" . esc_html__( 'If the campaign reaches its goal, you will be charged the full amount. If not, your reservation will be cancelled at no charge.', 'woo-conditional-preorders' ) . "\n\n";
+}
 
 printf(
 	esc_html__( 'View your reservation: %s', 'woo-conditional-preorders' ) . "\n",

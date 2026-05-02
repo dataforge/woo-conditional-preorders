@@ -11,28 +11,46 @@
  * Text Domain: woo-conditional-preorders
  * Domain Path: /languages
  * WC requires at least: 7.0
- * WC tested up to: 9.5
+ * WC tested up to: 10.7
+ * Update URI:  https://github.com/dataforge/woo-conditional-preorders
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WCPR_VERSION', '1.0.0' );
+if ( ! function_exists( 'get_file_data' ) ) {
+	require_once ABSPATH . 'wp-includes/functions.php';
+}
+$wcpr_plugin_header = get_file_data( __FILE__, [ 'Version' => 'Version' ] );
+
+define( 'WCPR_VERSION', $wcpr_plugin_header['Version'] ?: '0.0.0' );
 define( 'WCPR_DB_VERSION', '1.0.0' );
 define( 'WCPR_PLUGIN_FILE', __FILE__ );
+define( 'WCPR_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
 define( 'WCPR_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WCPR_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'WCPR_AS_GROUP', 'woo-conditional-preorders' );
 
-// Declare HPOS compatibility. cart_checkout_blocks is intentionally omitted:
-// the terms-acceptance checkbox and its server-side validation are wired to
-// classic-checkout hooks only; Blocks checkout support requires a Store API
-// extension and is not yet implemented.
+require_once WCPR_PLUGIN_DIR . 'includes/class-wcpr-updater.php';
+WCPR_Updater::init();
+
+// Declare HPOS and Checkout Blocks compatibility.
 add_action( 'before_woocommerce_init', function () {
 	if ( class_exists( \Automattic\WooCommerce\Utilities\FeaturesUtil::class ) ) {
 		\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'custom_order_tables', __FILE__, true );
+		\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'cart_checkout_blocks', __FILE__, true );
 	}
+} );
+
+add_action( 'woocommerce_blocks_loaded', function () {
+	if ( ! class_exists( 'Automattic\WooCommerce\Blocks\Integrations\IntegrationInterface' ) ) {
+		return;
+	}
+	require_once WCPR_PLUGIN_DIR . 'includes/class-wcpr-blocks-integration.php';
+	add_action( 'woocommerce_blocks_checkout_block_registration', function ( $integration_registry ) {
+		$integration_registry->register( new WCPR_Blocks_Integration() );
+	} );
 } );
 
 register_activation_hook( __FILE__, 'wcpr_activate' );

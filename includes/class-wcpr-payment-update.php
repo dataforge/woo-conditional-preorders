@@ -105,7 +105,7 @@ class WCPR_Payment_Update {
 	// -------------------------------------------------------------------------
 
 	public static function ajax_create_setup_intent(): void {
-		$order_id  = absint( $_POST['order_id'] ?? 0 );
+		$order_id  = absint( wp_unslash( $_POST['order_id'] ?? 0 ) );
 		$order_key = sanitize_text_field( wp_unslash( $_POST['order_key'] ?? '' ) );
 
 		if ( ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['nonce'] ?? '' ) ), 'wcpr_payment_update_' . $order_id ) ) {
@@ -172,7 +172,7 @@ class WCPR_Payment_Update {
 	// -------------------------------------------------------------------------
 
 	public static function ajax_save_payment_method(): void {
-		$order_id        = absint( $_POST['order_id'] ?? 0 );
+		$order_id        = absint( wp_unslash( $_POST['order_id'] ?? 0 ) );
 		$order_key       = sanitize_text_field( wp_unslash( $_POST['order_key'] ?? '' ) );
 		$setup_intent_id = sanitize_text_field( wp_unslash( $_POST['setup_intent_id'] ?? '' ) );
 
@@ -255,11 +255,21 @@ class WCPR_Payment_Update {
 			$order->update_meta_data( '_wcpr_verification_status', 'verified' );
 			$order->update_meta_data( '_wcpr_charge_attempts', 0 );
 			$order->update_meta_data( '_wcpr_last_charge_error', '' );
+			$order->delete_meta_data( '_wcpr_charge_attempt_number' );
+			$order->delete_meta_data( '_wcpr_charge_idempotency_key' );
+			$order->delete_meta_data( '_wcpr_retry_same_charge_attempt' );
+			$order->delete_meta_data( '_wcpr_charge_pending_started_at' );
 			if ( $token ) {
 				$order->update_meta_data( '_wcpr_payment_token_id', $token->get_id() );
 				$order->add_payment_token( $token );
 			}
-			$order->set_status( 'wcpr-reserved' );
+			$product_id     = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+			$campaign_state = $product_id ? WCPR_Campaign_Manager::get_campaign_state( $product_id ) : '';
+			$order->set_status(
+				WCPR_Campaign_Manager::STATE_ACTIVE === $campaign_state
+					? 'wcpr-reserved'
+					: 'wcpr-goal-met'
+			);
 			$order->add_order_note( __( 'Customer updated payment method via payment update portal. Reservation reactivated.', 'woo-conditional-preorders' ) );
 			$order->save();
 
@@ -268,8 +278,6 @@ class WCPR_Payment_Update {
 			// If the campaign is already funded/charging, schedule a charge via Action Scheduler
 			// so the order isn't stranded — the retry queue only processes wcpr-charge-failed,
 			// and doing it inline risks an AJAX timeout on a slow Stripe call.
-			$product_id     = (int) $order->get_meta( '_wcpr_campaign_product_id' );
-			$campaign_state = $product_id ? WCPR_Campaign_Manager::get_campaign_state( $product_id ) : '';
 			if ( in_array( $campaign_state, [ WCPR_Campaign_Manager::STATE_FUNDED, WCPR_Campaign_Manager::STATE_CHARGING ], true ) ) {
 				if ( WCPR_Cron::schedule_single_action_if_missing( 'wcpr_charge_single_order', [ 'order_id' => $order_id ] ) ) {
 					$order->add_order_note( __( 'Payment method updated; charge queued via scheduler.', 'woo-conditional-preorders' ) );
@@ -279,6 +287,8 @@ class WCPR_Payment_Update {
 					$charge_success = WCPR_Payment_Manager::charge_order( $order );
 					if ( ! $charge_success ) {
 						$order->add_order_note( __( 'Payment method updated, but inline charge retry failed.', 'woo-conditional-preorders' ) );
+					} elseif ( $product_id ) {
+						WCPR_Payment_Manager::maybe_mark_campaign_funded_if_complete( $product_id );
 					}
 				}
 			}
@@ -323,8 +333,9 @@ class WCPR_Payment_Update {
 			return null;
 		}
 
-		// Must be a preorder order.
-		if ( ! $order->get_meta( '_wcpr_campaign_product_id' ) ) {
+		// Must be a preorder order attached to a campaign that can still use updates.
+		$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+		if ( ! $product_id || ! self::campaign_allows_payment_update( $product_id ) ) {
 			return null;
 		}
 
@@ -340,6 +351,19 @@ class WCPR_Payment_Update {
 		}
 
 		return $order;
+	}
+
+	private static function campaign_allows_payment_update( int $product_id ): bool {
+		return in_array(
+			WCPR_Campaign_Manager::get_campaign_state( $product_id ),
+			[
+				WCPR_Campaign_Manager::STATE_ACTIVE,
+				WCPR_Campaign_Manager::STATE_GOAL_MET,
+				WCPR_Campaign_Manager::STATE_CHARGING,
+				WCPR_Campaign_Manager::STATE_FUNDED,
+			],
+			true
+		);
 	}
 
 	private static function get_order_gateway_id( WC_Order $order ): string {
@@ -444,6 +468,11 @@ class WCPR_Payment_Update {
 		}
 
 		$request = \WCPay\Core\Server\Request\Create_Setup_Intention::create();
+		foreach ( [ 'set_customer', 'set_payment_method_types', 'set_metadata', 'send' ] as $method ) {
+			if ( ! method_exists( $request, $method ) ) {
+				throw new Exception( sprintf( 'WooPayments setup intent request method unavailable: %s.', $method ) );
+			}
+		}
 		$request->set_customer( $customer_id );
 		$request->set_payment_method_types( [ 'card' ] );
 		$request->set_metadata( self::get_setup_intent_metadata( $order ) );
@@ -456,7 +485,12 @@ class WCPR_Payment_Update {
 			throw new Exception( 'WooPayments get setup intent request class unavailable.' );
 		}
 
-		return \WCPay\Core\Server\Request\Get_Setup_Intention::create( $setup_intent_id )->send();
+		$request = \WCPay\Core\Server\Request\Get_Setup_Intention::create( $setup_intent_id );
+		if ( ! method_exists( $request, 'send' ) ) {
+			throw new Exception( 'WooPayments get setup intent request send method unavailable.' );
+		}
+
+		return $request->send();
 	}
 
 	private static function get_setup_intent_metadata( WC_Order $order ): array {

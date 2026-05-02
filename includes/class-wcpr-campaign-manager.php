@@ -14,7 +14,9 @@ class WCPR_Campaign_Manager {
 		'wcpr-reserved',
 		'wcpr-goal-met',
 		'wcpr-charge-pending',
+		'wcpr-charge-failed',
 		'processing',
+		'completed',
 	];
 
 	/** Statuses eligible for a fresh charge batch (excludes wcpr-charge-pending to prevent double-charging interrupted batches). */
@@ -46,6 +48,8 @@ class WCPR_Campaign_Manager {
 		add_action( 'wcpr_order_charge_failed', [ __CLASS__, 'bust_progress_cache_from_order' ], 5, 4 );
 		add_action( 'wcpr_reservation_cancelled_campaign_failed', [ __CLASS__, 'bust_progress_cache_from_order' ], 5, 2 );
 		add_action( 'wcpr_reservation_cancelled_admin', [ __CLASS__, 'bust_progress_cache_from_order' ], 5, 2 );
+		add_action( 'wcpr_reservation_cancelled_customer', [ __CLASS__, 'bust_progress_cache_from_order' ], 5, 2 );
+		add_action( 'woocommerce_order_status_changed', [ __CLASS__, 'on_order_status_changed' ], 10, 4 );
 	}
 
 	// -------------------------------------------------------------------------
@@ -106,17 +110,7 @@ class WCPR_Campaign_Manager {
 			return $cached;
 		}
 
-		$orders = wc_get_orders( [
-			'status'     => self::COUNTABLE_STATUSES,
-			'limit'      => -1,
-			'return'     => 'objects',
-			'meta_query' => [
-				[
-					'key'   => '_wcpr_campaign_product_id',
-					'value' => $product_id,
-				],
-			],
-		] );
+		$orders = self::query_orders_by_campaign( $product_id, self::COUNTABLE_STATUSES );
 
 		$quantity = 0;
 		$revenue  = 0.0;
@@ -132,7 +126,7 @@ class WCPR_Campaign_Manager {
 			$reserved_qty    = (int) $order->get_meta( '_wcpr_reserved_quantity' );
 			$reserved_amount = (float) $order->get_meta( '_wcpr_reserved_amount' );
 			$quantity        += max( 0, $reserved_qty );
-			$revenue         += $reserved_amount;
+			$revenue         += max( 0.0, $reserved_amount );
 		}
 
 		$result = compact( 'quantity', 'revenue' );
@@ -274,6 +268,49 @@ class WCPR_Campaign_Manager {
 		}
 	}
 
+	/**
+	 * Handles customer/admin cancellation through WooCommerce's native cancel flow.
+	 *
+	 * @param int      $order_id
+	 * @param string   $from
+	 * @param string   $to
+	 * @param WC_Order $order
+	 */
+	public static function on_order_status_changed( int $order_id, string $from, string $to, WC_Order $order ): void {
+		$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+		if ( $product_id ) {
+			delete_transient( 'wcpr_campaign_progress_' . $product_id );
+		}
+
+		if ( 'cancelled' !== $to ) {
+			return;
+		}
+
+		if ( ! in_array( $from, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ], true ) ) {
+			return;
+		}
+
+		if ( ! $product_id ) {
+			return;
+		}
+
+		if ( ! WCPR_Payment_Manager::acquire_order_charge_lock( $order_id ) ) {
+			$order->set_status( $from );
+			$order->add_order_note( __( 'Cancellation was blocked because a conditional preorder charge attempt is currently running. Please try again after the charge attempt finishes.', 'woo-conditional-preorders' ) );
+			$order->save();
+			return;
+		}
+
+		try {
+			WCPR_Cron::cancel_scheduled_order_charge( $order_id );
+			$order->add_order_note( __( 'Conditional preorder reservation cancelled through WooCommerce order cancellation.', 'woo-conditional-preorders' ) );
+
+			do_action( 'wcpr_reservation_cancelled_customer', $order, $product_id );
+		} finally {
+			WCPR_Payment_Manager::release_order_charge_lock( $order_id );
+		}
+	}
+
 	// -------------------------------------------------------------------------
 	// Deadline processing
 	// -------------------------------------------------------------------------
@@ -380,19 +417,10 @@ class WCPR_Campaign_Manager {
 
 	private static function cancel_reserved_orders( int $product_id ): void {
 		$statuses = [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ];
-		$orders   = wc_get_orders( [
-			'status'     => $statuses,
-			'limit'      => -1,
-			'return'     => 'objects',
-			'meta_query' => [
-				[
-					'key'   => '_wcpr_campaign_product_id',
-					'value' => $product_id,
-				],
-			],
-		] );
+		$orders   = self::query_orders_by_campaign( $product_id, $statuses );
 
 		foreach ( $orders as $order ) {
+			WCPR_Cron::cancel_scheduled_order_charge( $order->get_id() );
 			$order->set_status( 'wcpr-campaign-failed' );
 			$order->add_order_note( __( 'Preorder campaign deadline passed without reaching the goal. Reservation cancelled.', 'woo-conditional-preorders' ) );
 			$order->save();
@@ -413,17 +441,7 @@ class WCPR_Campaign_Manager {
 	 * @return WC_Order[]
 	 */
 	public static function get_reserved_orders( int $product_id ): array {
-		return wc_get_orders( [
-			'status'     => self::COUNTABLE_STATUSES,
-			'limit'      => -1,
-			'return'     => 'objects',
-			'meta_query' => [
-				[
-					'key'   => '_wcpr_campaign_product_id',
-					'value' => $product_id,
-				],
-			],
-		] );
+		return self::query_orders_by_campaign( $product_id, self::COUNTABLE_STATUSES );
 	}
 
 	// -------------------------------------------------------------------------
@@ -516,16 +534,44 @@ class WCPR_Campaign_Manager {
 	 * @return WC_Order[]
 	 */
 	public static function get_chargeable_orders( int $product_id ): array {
-		return wc_get_orders( [
-			'status'     => self::CHARGEABLE_STATUSES,
-			'limit'      => -1,
-			'return'     => 'objects',
-			'meta_query' => [
-				[
-					'key'   => '_wcpr_campaign_product_id',
-					'value' => $product_id,
+		return self::query_orders_by_campaign( $product_id, self::CHARGEABLE_STATUSES );
+	}
+
+	/**
+	 * Fetch campaign orders in bounded pages to avoid a single unbounded query.
+	 *
+	 * @param int      $product_id Campaign product ID.
+	 * @param string[] $statuses   WooCommerce order statuses without wc- prefix.
+	 * @return WC_Order[]
+	 */
+	private static function query_orders_by_campaign( int $product_id, array $statuses ): array {
+		$orders = [];
+		$page   = 1;
+		$limit  = 100;
+
+		do {
+			$batch = wc_get_orders( [
+				'status'     => $statuses,
+				'limit'      => $limit,
+				'paged'      => $page,
+				'return'     => 'objects',
+				'meta_query' => [
+					[
+						'key'   => '_wcpr_campaign_product_id',
+						'value' => $product_id,
+					],
 				],
-			],
-		] );
+			] );
+
+			foreach ( $batch as $order ) {
+				if ( $order instanceof WC_Order ) {
+					$orders[] = $order;
+				}
+			}
+
+			$page++;
+		} while ( count( $batch ) === $limit );
+
+		return $orders;
 	}
 }

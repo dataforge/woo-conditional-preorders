@@ -15,6 +15,9 @@ do_action( 'woocommerce_email_header', $email_heading, $email );
 
 $product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
 $deadline   = WCPR_Campaign_Manager::get_deadline( $product_id );
+$reserved_total = (float) ( $order->get_meta( '_wcpr_reserved_total' ) ?: $order->get_total() );
+$deposit_paid   = (float) $order->get_meta( '_wcpr_deposit_paid' );
+$balance_due    = max( 0.0, $reserved_total - $deposit_paid );
 ?>
 
 <p>
@@ -27,9 +30,22 @@ $deadline   = WCPR_Campaign_Manager::get_deadline( $product_id );
 	?>
 </p>
 
-<p>
-	<?php esc_html_e( 'Your conditional preorder reservation has been confirmed. Your payment method has been verified and saved, but you will not be charged today.', 'woo-conditional-preorders' ); ?>
-</p>
+<?php if ( $deposit_paid > 0 ) : ?>
+	<p>
+		<?php
+		printf(
+			/* translators: 1: formatted deposit amount, 2: formatted balance amount */
+			esc_html__( 'Your conditional preorder reservation has been confirmed. A deposit of %1$s was charged today and your payment method has been saved for the remaining balance of %2$s if the campaign succeeds.', 'woo-conditional-preorders' ),
+			wp_kses_post( wc_price( $deposit_paid ) ),
+			wp_kses_post( wc_price( $balance_due ) )
+		);
+		?>
+	</p>
+<?php else : ?>
+	<p>
+		<?php esc_html_e( 'Your conditional preorder reservation has been confirmed. Your payment method has been verified and saved, but you will not be charged today.', 'woo-conditional-preorders' ); ?>
+	</p>
+<?php endif; ?>
 
 <h2><?php esc_html_e( 'Reservation Details', 'woo-conditional-preorders' ); ?></h2>
 
@@ -68,13 +84,27 @@ $deadline   = WCPR_Campaign_Manager::get_deadline( $product_id );
 		<td style="padding:9px;border-bottom:1px solid #eee;">#<?php echo esc_html( $order->get_order_number() ); ?></td>
 	</tr>
 	<tr>
-		<th style="text-align:left;padding:9px;"><?php esc_html_e( 'Amount (if charged)', 'woo-conditional-preorders' ); ?></th>
-		<td style="padding:9px;"><?php echo wp_kses_post( $order->get_formatted_order_total() ); ?></td>
+		<th style="text-align:left;padding:9px;border-bottom:1px solid #eee;"><?php esc_html_e( 'Reserved Total', 'woo-conditional-preorders' ); ?></th>
+		<td style="padding:9px;border-bottom:1px solid #eee;"><?php echo wp_kses_post( wc_price( $reserved_total ) ); ?></td>
 	</tr>
+	<?php if ( $deposit_paid > 0 ) : ?>
+	<tr>
+		<th style="text-align:left;padding:9px;border-bottom:1px solid #eee;"><?php esc_html_e( 'Deposit Paid', 'woo-conditional-preorders' ); ?></th>
+		<td style="padding:9px;border-bottom:1px solid #eee;"><?php echo wp_kses_post( wc_price( $deposit_paid ) ); ?></td>
+	</tr>
+	<tr>
+		<th style="text-align:left;padding:9px;"><?php esc_html_e( 'Balance if Funded', 'woo-conditional-preorders' ); ?></th>
+		<td style="padding:9px;"><?php echo wp_kses_post( wc_price( $balance_due ) ); ?></td>
+	</tr>
+	<?php endif; ?>
 </table>
 
 <p>
-	<?php esc_html_e( 'If the campaign reaches its goal, you will be charged the full amount using the payment method you provided. If the goal is not reached before the deadline, your reservation will be cancelled and you will not be charged.', 'woo-conditional-preorders' ); ?>
+	<?php
+	echo $deposit_paid > 0
+		? esc_html__( 'If the campaign reaches its goal, you will be charged the remaining balance using the saved payment method. If the goal is not reached before the deadline, your reservation will be cancelled and your deposit will be refunded.', 'woo-conditional-preorders' )
+		: esc_html__( 'If the campaign reaches its goal, you will be charged the full amount using the payment method you provided. If the goal is not reached before the deadline, your reservation will be cancelled and you will not be charged.', 'woo-conditional-preorders' );
+	?>
 </p>
 
 <p>

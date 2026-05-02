@@ -15,7 +15,7 @@ class WCPR_Emails {
 		add_action( 'wcpr_order_reserved', [ __CLASS__, 'trigger_reservation_confirmed' ], 30, 2 );
 		add_action( 'wcpr_reservation_cancelled_campaign_failed', [ __CLASS__, 'trigger_campaign_failed' ], 10, 2 );
 		add_action( 'wcpr_reservation_cancelled_admin', [ __CLASS__, 'trigger_campaign_cancelled_admin' ], 10, 2 );
-		add_action( 'wcpr_send_payment_failed_email', [ __CLASS__, 'trigger_payment_failed' ], 10, 1 );
+		add_action( 'wcpr_send_payment_failed_email', [ __CLASS__, 'trigger_payment_failed' ], 10, 2 );
 	}
 
 	public static function register_email_classes( array $emails ): array {
@@ -66,10 +66,10 @@ class WCPR_Emails {
 		remove_filter( 'woocommerce_email_heading_wcpr_campaign_failed', $filter );
 	}
 
-	public static function trigger_payment_failed( WC_Order $order ): void {
+	public static function trigger_payment_failed( WC_Order $order, bool $force = false ): void {
 		// Rate-limit: don't send more than one payment-failed email per 24 hours per order.
 		$last_sent = (int) $order->get_meta( '_wcpr_payment_failed_email_sent_at' );
-		if ( $last_sent && ( time() - $last_sent ) < DAY_IN_SECONDS ) {
+		if ( ! $force && $last_sent && ( time() - $last_sent ) < DAY_IN_SECONDS ) {
 			return;
 		}
 

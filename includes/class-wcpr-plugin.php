@@ -84,7 +84,17 @@ class WCPR_Plugin {
 			'wcpr-frontend',
 			WCPR_PLUGIN_URL . 'assets/css/frontend.css',
 			[],
-			WCPR_VERSION
+			(string) filemtime( WCPR_PLUGIN_DIR . 'assets/css/frontend.css' )
 		);
+
+		if ( is_checkout() ) {
+			wp_enqueue_script(
+				'wcpr-frontend',
+				WCPR_PLUGIN_URL . 'assets/js/frontend.js',
+				[],
+				(string) filemtime( WCPR_PLUGIN_DIR . 'assets/js/frontend.js' ),
+				true
+			);
+		}
 	}
 }

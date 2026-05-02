@@ -14,6 +14,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 do_action( 'woocommerce_email_header', $email_heading, $email );
 
 $product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+$deposit_paid = (float) $order->get_meta( '_wcpr_deposit_paid' );
+$deposit_refunded = 'yes' === $order->get_meta( '_wcpr_deposit_refunded' );
 ?>
 
 <p>
@@ -37,7 +39,23 @@ $product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
 </p>
 
 <p>
-	<?php esc_html_e( 'Your reservation has been cancelled and your payment method has not been charged. No action is required on your part.', 'woo-conditional-preorders' ); ?>
+	<?php
+	if ( $deposit_paid > 0 && $deposit_refunded ) {
+		printf(
+			/* translators: %s: formatted deposit amount */
+			esc_html__( 'Your reservation has been cancelled and your deposit of %s has been refunded. No action is required on your part.', 'woo-conditional-preorders' ),
+			wp_kses_post( wc_price( $deposit_paid ) )
+		);
+	} elseif ( $deposit_paid > 0 ) {
+		printf(
+			/* translators: %s: formatted deposit amount */
+			esc_html__( 'Your reservation has been cancelled. We attempted to refund your deposit of %s; please contact the store if you do not see the refund.', 'woo-conditional-preorders' ),
+			wp_kses_post( wc_price( $deposit_paid ) )
+		);
+	} else {
+		esc_html_e( 'Your reservation has been cancelled and your payment method has not been charged. No action is required on your part.', 'woo-conditional-preorders' );
+	}
+	?>
 </p>
 
 <p>

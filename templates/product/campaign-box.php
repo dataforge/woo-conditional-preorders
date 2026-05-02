@@ -13,11 +13,14 @@
  * @var float  $progress_percent
  * @var int    $deadline        Unix timestamp or 0
  * @var string $campaign_state  WCPR_Campaign_Manager state constant
+ * @var string $charge_mode     'save_charge_later' | 'deposit'
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
+
+$charge_mode = $charge_mode ?? WCPR_Campaign_Manager::get_charge_mode( (int) $product_id );
 ?>
 
 <div class="wcpr-campaign-box">
@@ -42,7 +45,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 					<?php
 					printf(
 						/* translators: 1: quantity, 2: revenue amount */
-						esc_html__( '%1$s &amp; %2$s', 'woo-conditional-preorders' ),
+						esc_html__( '%1$s and %2$s', 'woo-conditional-preorders' ),
 						sprintf(
 							/* translators: %d: number of reservations */
 							esc_html( _n( '%d reservation', '%d reservations', $goal_quantity, 'woo-conditional-preorders' ) ),
@@ -132,7 +135,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 					<?php
 					printf(
 						/* translators: 1: current reservations, 2: goal reservations, 3: current revenue, 4: goal revenue, 5: percentage */
-						esc_html__( '%1$s / %2$s reservations &amp; %3$s / %4$s — %5$s%% funded', 'woo-conditional-preorders' ),
+						esc_html__( '%1$s / %2$s reservations and %3$s / %4$s — %5$s%% funded', 'woo-conditional-preorders' ),
 						number_format_i18n( $progress['quantity'] ),
 						number_format_i18n( $goal_quantity ),
 						wp_kses_post( wc_price( $progress['revenue'] ) ),
@@ -156,6 +159,10 @@ if ( ! defined( 'ABSPATH' ) ) {
 	<?php endif; ?>
 
 	<p class="wcpr-campaign-box__notice">
-		<?php esc_html_e( 'Your payment method will be verified and saved today. You will only be charged if the campaign reaches its goal before the deadline.', 'woo-conditional-preorders' ); ?>
+		<?php
+		echo 'deposit' === $charge_mode
+			? esc_html__( 'A deposit is charged today and your payment method is saved for the remaining balance. If the campaign does not reach its goal before the deadline, your reservation is cancelled and your deposit is refunded.', 'woo-conditional-preorders' )
+			: esc_html__( 'Your payment method will be verified and saved today. You will only be charged if the campaign reaches its goal before the deadline.', 'woo-conditional-preorders' );
+		?>
 	</p>
 </div>

@@ -30,6 +30,10 @@ delete_option( '_wcpr_remove_data_on_uninstall' );
 // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 $wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '\_wcpr\_charge\_lock\_%'" );
 
+// Order charge lock options (_wcpr_order_charge_lock_{order_id}).
+// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '\_wcpr\_order\_charge\_lock\_%'" );
+
 // Deadline lock options (_wcpr_deadline_lock_{product_id}) — deleted in finally blocks normally,
 // but may persist if a PHP process crashed mid-execution.
 // phpcs:ignore WordPress.DB.DirectDatabaseQuery

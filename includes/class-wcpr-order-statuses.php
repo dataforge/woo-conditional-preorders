@@ -9,7 +9,6 @@ class WCPR_Order_Statuses {
 		add_action( 'init', [ __CLASS__, 'register_statuses' ] );
 		add_filter( 'wc_order_statuses', [ __CLASS__, 'add_to_wc_statuses' ] );
 		add_filter( 'woocommerce_valid_order_statuses_for_cancel', [ __CLASS__, 'add_cancellable_statuses' ] );
-		add_filter( 'woocommerce_valid_order_statuses_for_payment', [ __CLASS__, 'add_payable_statuses' ] );
 	}
 
 	public static function register_statuses(): void {
@@ -65,22 +64,6 @@ class WCPR_Order_Statuses {
 		return array_merge( $statuses, [
 			'wcpr-reserved',
 			'wcpr-goal-met',
-			'wcpr-charge-pending',
-			'wcpr-charge-failed',
-		] );
-	}
-
-	/**
-	 * Allow preorder orders to be paid (e.g. via pay-for-order page) when in active reservation statuses.
-	 *
-	 * @param string[] $statuses
-	 * @return string[]
-	 */
-	public static function add_payable_statuses( array $statuses ): array {
-		return array_merge( $statuses, [
-			'wcpr-reserved',
-			'wcpr-goal-met',
-			'wcpr-charge-pending',
 			'wcpr-charge-failed',
 		] );
 	}
