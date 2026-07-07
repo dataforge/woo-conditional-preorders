@@ -29,14 +29,10 @@ class WCPR_Updater {
 		}
 
 		$remote_version = (string) preg_replace( '/^v/', '', (string) $release->tag_name );
-
-		if ( version_compare( WCPR_VERSION, $remote_version, '>=' ) ) {
-			return $update;
-		}
-
 		return [
 			'slug'    => self::SLUG,
 			'version' => $remote_version,
+			'new_version' => $remote_version,
 			'url'     => $release->html_url,
 			'package' => self::get_asset_url( $release ),
 		];
@@ -80,7 +76,7 @@ class WCPR_Updater {
 
 		$backup_dir = '';
 		if ( $wp_filesystem->exists( $expected_dir ) ) {
-			$backup_dir = $expected_dir . '.bak-' . time();
+			$backup_dir = $expected_dir . '.bak-' . time() . '-' . wp_rand( 1000, 9999 );
 			if ( ! $wp_filesystem->move( $expected_dir, $backup_dir, true ) ) {
 				return $result;
 			}
@@ -191,22 +187,24 @@ class WCPR_Updater {
 			}
 		}
 
-		$response = wp_remote_get( 'https://api.github.com/repos/' . self::GITHUB_REPO . '/releases/latest', [
-			'headers' => [
+		$url = 'https://api.github.com/repos/' . self::GITHUB_REPO . '/releases/latest';
+
+		$response = wp_remote_get( $url, array(
+			'headers' => array(
 				'Accept'     => 'application/vnd.github.v3+json',
 				'User-Agent' => 'WordPress/' . get_bloginfo( 'version' ) . '; ' . home_url(),
-			],
+			),
 			'timeout' => 10,
-		] );
+		) );
 
 		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
-			set_transient( self::CACHE_KEY, [ '__error' => true ], 5 * MINUTE_IN_SECONDS );
+			set_transient( self::CACHE_KEY, array( '__error' => true ), 5 * MINUTE_IN_SECONDS );
 			return false;
 		}
 
 		$release = json_decode( wp_remote_retrieve_body( $response ) );
 		if ( ! $release || empty( $release->tag_name ) ) {
-			set_transient( self::CACHE_KEY, [ '__error' => true ], 5 * MINUTE_IN_SECONDS );
+			set_transient( self::CACHE_KEY, array( '__error' => true ), 5 * MINUTE_IN_SECONDS );
 			return false;
 		}
 
@@ -215,7 +213,7 @@ class WCPR_Updater {
 		$slim->html_url    = $release->html_url ?? '';
 		$slim->body        = $release->body ?? '';
 		$slim->zipball_url = $release->zipball_url ?? '';
-		$slim->assets      = [];
+		$slim->assets      = array();
 		if ( ! empty( $release->assets ) && is_array( $release->assets ) ) {
 			foreach ( $release->assets as $asset ) {
 				$a                       = new stdClass();
