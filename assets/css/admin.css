@@ -35,6 +35,16 @@
 	display: block;
 }
 
+/* Help text on its own line under these dropdowns. */
+#wcpr_conditional_preorder_data ._wcpr_charge_trigger_field .description,
+#wcpr_conditional_preorder_data ._wcpr_deadline_behavior_field .description {
+	display: block;
+	clear: both;
+	margin: 6px 0 0;
+	padding: 0;
+}
+
+#wcpr_conditional_preorder_data.goal-revenue ._wcpr_goal_unit_label_field,
 #wcpr_conditional_preorder_data.goal-revenue ._wcpr_goal_quantity_field {
 	display: none;
 }

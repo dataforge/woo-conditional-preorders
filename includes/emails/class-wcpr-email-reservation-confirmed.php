@@ -49,14 +49,15 @@ class WCPR_Email_Reservation_Confirmed extends WC_Email {
 			$this->placeholders['{goal}'] = strip_tags( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
 		} elseif ( 'both' === $goal_type ) {
 			$this->placeholders['{goal}'] = number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) )
-				. ' ' . __( 'reservations', 'woo-conditional-preorders' )
+				. ' ' . WCPR_Campaign_Manager::get_goal_unit_label( $product_id )
 				. ' & ' . strip_tags( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
 		} else {
-			$this->placeholders['{goal}'] = number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) );
+			$this->placeholders['{goal}'] = number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) )
+				. ' ' . WCPR_Campaign_Manager::get_goal_unit_label( $product_id );
 		}
 
 		$deadline                          = WCPR_Campaign_Manager::get_deadline( $product_id );
-		$this->placeholders['{deadline}']  = $deadline ? date_i18n( get_option( 'date_format' ), $deadline ) : '';
+		$this->placeholders['{deadline}']  = $deadline ? wp_date( get_option( 'date_format' ), $deadline ) : '';
 
 		$this->recipient = $order->get_billing_email();
 

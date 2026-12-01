@@ -73,12 +73,12 @@ do_action( 'wcpr_email_reservation_confirmed_after_intro', $order, $product_id, 
 				echo wp_kses_post( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
 			} elseif ( 'both' === $goal_type ) {
 				echo esc_html( number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ) );
-				echo ' ' . esc_html__( 'reservations', 'woo-conditional-preorders' );
+				echo ' ' . esc_html( WCPR_Campaign_Manager::get_goal_unit_label( $product_id ) );
 				echo ' &amp; ';
 				echo wp_kses_post( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
 			} else {
 				echo esc_html( number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ) );
-				echo ' ' . esc_html__( 'reservations', 'woo-conditional-preorders' );
+				echo ' ' . esc_html( WCPR_Campaign_Manager::get_goal_unit_label( $product_id ) );
 			}
 			?>
 		</td>
@@ -86,7 +86,7 @@ do_action( 'wcpr_email_reservation_confirmed_after_intro', $order, $product_id, 
 	<?php if ( $deadline ) : ?>
 	<tr>
 		<th style="text-align:left;padding:9px;border-bottom:1px solid #eee;"><?php esc_html_e( 'Deadline', 'woo-conditional-preorders' ); ?></th>
-		<td style="padding:9px;border-bottom:1px solid #eee;"><?php echo esc_html( date_i18n( get_option( 'date_format' ), $deadline ) ); ?></td>
+		<td style="padding:9px;border-bottom:1px solid #eee;"><?php echo esc_html( wp_date( get_option( 'date_format' ), $deadline ) ); ?></td>
 	</tr>
 	<?php endif; ?>
 	<tr>
@@ -112,8 +112,9 @@ do_action( 'wcpr_email_reservation_confirmed_after_intro', $order, $product_id, 
 <p>
 	<?php
 	echo $deposit_paid > 0
-		? esc_html__( 'If the campaign reaches its goal, you will be charged the remaining balance using the saved payment method. If the goal is not reached before the deadline, your reservation will be cancelled and your deposit will be refunded.', 'woo-conditional-preorders' )
-		: esc_html__( 'If the campaign reaches its goal, you will be charged the full amount using the payment method you provided. If the goal is not reached before the deadline, your reservation will be cancelled and you will not be charged.', 'woo-conditional-preorders' );
+		? esc_html__( 'When the campaign reaches its goal, you will be charged the remaining balance using the saved payment method.', 'woo-conditional-preorders' )
+		: esc_html__( 'When the campaign reaches its goal, you will be charged the full amount using the payment method you provided.', 'woo-conditional-preorders' );
+	echo ' ' . esc_html( WCPR_Campaign_Manager::missed_goal_sentence( $product_id, $deposit_paid > 0 ) );
 	?>
 </p>
 

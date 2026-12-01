@@ -190,7 +190,7 @@ class WCPR_Admin {
 			<td>
 				<?php
 				$deadline = WCPR_Campaign_Manager::get_deadline( $c['product_id'] );
-				echo $deadline ? esc_html( date_i18n( get_option( 'date_format' ), $deadline ) ) : '—';
+				echo $deadline ? esc_html( wp_date( get_option( 'date_format' ), $deadline ) ) : '—';
 				?>
 			</td>
 			<td>
@@ -306,7 +306,7 @@ class WCPR_Admin {
 					<td>
 						<?php
 						$deadline = WCPR_Campaign_Manager::get_deadline( $product_id );
-						echo $deadline ? esc_html( date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $deadline ) ) : '—';
+						echo $deadline ? esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $deadline ) ) : '—';
 						?>
 					</td>
 				</tr>
@@ -494,6 +494,7 @@ class WCPR_Admin {
 			}
 
 			WCPR_Campaign_Manager::set_campaign_state( $product_id, WCPR_Campaign_Manager::STATE_CANCELLED );
+			delete_post_meta( $product_id, '_wcpr_held_for_review' ); // cancelled by the admin, not held
 			WCPR_Cron::cancel_scheduled_campaign_charge( $product_id );
 
 			foreach ( $orders as $order ) {
@@ -539,31 +540,11 @@ class WCPR_Admin {
 			wp_die( esc_html__( 'Only draft campaigns can be activated.', 'woo-conditional-preorders' ) );
 		}
 
-		$goal_type     = WCPR_Campaign_Manager::get_goal_type( $product_id );
-		$goal_quantity = WCPR_Campaign_Manager::get_goal_quantity( $product_id );
-		$goal_revenue  = WCPR_Campaign_Manager::get_goal_revenue( $product_id );
-		$deadline      = WCPR_Campaign_Manager::get_deadline( $product_id );
-		$start         = (int) get_post_meta( $product_id, '_wcpr_campaign_start', true );
-
-		$errors = [];
 		$redirect_to = 'detail' === sanitize_key( wp_unslash( $_GET['redirect'] ?? '' ) )
 			? admin_url( 'admin.php?page=wcpr-campaigns&campaign=' . $product_id )
 			: admin_url( 'admin.php?page=wcpr-campaigns' );
 
-		if ( 'revenue' === $goal_type && $goal_revenue <= 0 ) {
-			$errors[] = __( 'A revenue goal greater than zero is required.', 'woo-conditional-preorders' );
-		} elseif ( 'both' === $goal_type && ( $goal_quantity <= 0 || $goal_revenue <= 0 ) ) {
-			$errors[] = __( 'Both a quantity goal and a revenue goal greater than zero are required.', 'woo-conditional-preorders' );
-		} elseif ( 'quantity' === $goal_type && $goal_quantity <= 0 ) {
-			$errors[] = __( 'A quantity goal greater than zero is required.', 'woo-conditional-preorders' );
-		}
-
-		if ( ! $deadline || $deadline <= time() ) {
-			$errors[] = __( 'The campaign deadline must be set to a future date.', 'woo-conditional-preorders' );
-		}
-		if ( $start && $deadline && $start >= $deadline ) {
-			$errors[] = __( 'The campaign start date must be earlier than the deadline.', 'woo-conditional-preorders' );
-		}
+		$errors = WCPR_Campaign_Manager::activation_errors( $product_id );
 
 		if ( $errors ) {
 			$notice_key = 'wcpr_activate_error_' . get_current_user_id();
@@ -676,7 +657,7 @@ class WCPR_Admin {
 					$deposit_paid ?: '',
 					wc_get_order_status_name( $order_status ),
 					$created_date ? $created_date->date( 'Y-m-d H:i:s' ) : '',
-					$charge_ts ? gmdate( 'Y-m-d H:i:s', $charge_ts ) : '',
+					$charge_ts ? wp_date( 'Y-m-d H:i:s', $charge_ts ) : '', // site time, like the reservation date column
 					self::escape_csv_formula( $charge_status ),
 					self::escape_csv_formula( (string) $transaction_id ),
 				] );
@@ -911,12 +892,12 @@ class WCPR_Admin {
 			echo wp_kses_post( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
 		} elseif ( 'both' === $goal_type ) {
 			echo esc_html( number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ) );
-			echo ' ' . esc_html__( 'reservations', 'woo-conditional-preorders' );
+			echo ' ' . esc_html( WCPR_Campaign_Manager::get_goal_unit_label( $product_id ) );
 			echo ' &amp; ';
 			echo wp_kses_post( wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ) );
 		} else {
 			echo esc_html( number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ) );
-			echo ' ' . esc_html__( 'reservations', 'woo-conditional-preorders' );
+			echo ' ' . esc_html( WCPR_Campaign_Manager::get_goal_unit_label( $product_id ) );
 		}
 	}
 
@@ -953,19 +934,21 @@ class WCPR_Admin {
 			) );
 		} elseif ( 'both' === $goal_type ) {
 			echo wp_kses_post( sprintf(
-				/* translators: 1: current qty, 2: goal qty, 3: current revenue, 4: goal revenue */
-				__( '%1$s / %2$s reservations and %3$s of %4$s', 'woo-conditional-preorders' ),
+				/* translators: 1: current qty, 2: goal qty, 3: current revenue, 4: goal revenue, 5: goal unit label */
+				__( '%1$s / %2$s %5$s and %3$s of %4$s', 'woo-conditional-preorders' ),
 				number_format_i18n( $progress['quantity'] ),
 				number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ),
 				wc_price( $progress['revenue'] ),
-				wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) )
+				wc_price( WCPR_Campaign_Manager::get_goal_revenue( $product_id ) ),
+				esc_html( WCPR_Campaign_Manager::get_goal_unit_label( $product_id ) )
 			) );
 		} else {
 			printf(
-				/* translators: 1: reserved count, 2: goal count */
-				esc_html__( '%1$s / %2$s reservations', 'woo-conditional-preorders' ),
+				/* translators: 1: reserved count, 2: goal count, 3: goal unit label */
+				esc_html__( '%1$s / %2$s %3$s', 'woo-conditional-preorders' ),
 				number_format_i18n( $progress['quantity'] ),
-				number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) )
+				number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ),
+				esc_html( WCPR_Campaign_Manager::get_goal_unit_label( $product_id ) )
 			);
 		}
 		echo ' (' . esc_html( number_format_i18n( WCPR_Campaign_Manager::get_progress_percent( $product_id ), 1 ) ) . '%)';

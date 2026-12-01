@@ -47,13 +47,14 @@ if ( 'revenue' === $goal_type ) {
 	$goal_text = esc_html( strip_tags( wc_price( $goal_revenue ) ) );
 } elseif ( 'both' === $goal_type ) {
 	$goal_text = sprintf(
-		/* translators: 1: quantity, 2: revenue */
-		esc_html__( '%1$s reservations and %2$s', 'woo-conditional-preorders' ),
+		/* translators: 1: quantity, 2: revenue, 3: goal unit label */
+		esc_html__( '%1$s %3$s and %2$s', 'woo-conditional-preorders' ),
 		number_format_i18n( $goal_quantity ),
-		strip_tags( wc_price( $goal_revenue ) )
+		strip_tags( wc_price( $goal_revenue ) ),
+		wp_strip_all_tags( WCPR_Campaign_Manager::get_goal_unit_label( $product_id ) )
 	);
 } else {
-	$goal_text = number_format_i18n( $goal_quantity ) . ' ' . esc_html__( 'reservations', 'woo-conditional-preorders' );
+	$goal_text = number_format_i18n( $goal_quantity ) . ' ' . wp_strip_all_tags( WCPR_Campaign_Manager::get_goal_unit_label( $product_id ) );
 }
 
 printf(
@@ -69,7 +70,7 @@ printf(
 if ( $deadline ) {
 	printf(
 		esc_html__( 'Deadline: %s', 'woo-conditional-preorders' ) . "\n",
-		date_i18n( get_option( 'date_format' ), $deadline )
+		wp_date( get_option( 'date_format' ), $deadline )
 	);
 }
 
@@ -92,9 +93,9 @@ if ( $deposit_paid > 0 ) {
 		esc_html__( 'Balance if funded: %s', 'woo-conditional-preorders' ) . "\n\n",
 		strip_tags( wc_price( $balance_due ) )
 	);
-	echo esc_html__( 'If the campaign reaches its goal, you will be charged the remaining balance. If not, your reservation will be cancelled and your deposit will be refunded.', 'woo-conditional-preorders' ) . "\n\n";
+	echo esc_html__( 'When the campaign reaches its goal, you will be charged the remaining balance.', 'woo-conditional-preorders' ) . ' ' . WCPR_Campaign_Manager::missed_goal_sentence( $product_id, true ) . "\n\n";
 } else {
-	echo "\n" . esc_html__( 'If the campaign reaches its goal, you will be charged the full amount. If not, your reservation will be cancelled at no charge.', 'woo-conditional-preorders' ) . "\n\n";
+	echo "\n" . esc_html__( 'When the campaign reaches its goal, you will be charged the full amount.', 'woo-conditional-preorders' ) . ' ' . WCPR_Campaign_Manager::missed_goal_sentence( $product_id, false ) . "\n\n";
 }
 
 printf(

@@ -53,6 +53,12 @@ class WCPR_Cart_Checkout {
 		// Frontend campaign box.
 		add_action( 'woocommerce_before_add_to_cart_button', [ __CLASS__, 'render_campaign_box' ] );
 
+		// An enabled campaign that hasn't opened yet (not started, or a future start
+		// date) must not sell the product at full price in the meantime.
+		add_filter( 'woocommerce_is_purchasable', [ __CLASS__, 'block_until_campaign_opens' ], 10, 2 );
+		add_filter( 'woocommerce_variation_is_purchasable', [ __CLASS__, 'block_until_campaign_opens' ], 10, 2 );
+		add_action( 'woocommerce_single_product_summary', [ __CLASS__, 'render_not_open_notice' ], 25 );
+
 			// Force $0 checkout total so Stripe uses SetupIntent; snapshot real amounts for later charging.
 			add_filter( 'woocommerce_calculated_total', [ __CLASS__, 'zero_preorder_cart_total' ], 10, 2 );
 			add_filter( 'woocommerce_cart_needs_payment', [ __CLASS__, 'force_cart_payment_for_preorder' ], 10, 2 );
@@ -347,7 +353,8 @@ class WCPR_Cart_Checkout {
 		return [
 			'hasPreorder' => true,
 			'productId'   => $product_id,
-			'termsText'   => self::build_terms_text( $product_id ),
+			// Plain text: the block renders it as a text node, so price HTML would show as tags.
+			'termsText'   => html_entity_decode( wp_strip_all_tags( self::build_terms_text( $product_id ) ), ENT_QUOTES, 'UTF-8' ),
 		];
 	}
 
@@ -706,6 +713,58 @@ class WCPR_Cart_Checkout {
 	// Frontend campaign box
 	// -------------------------------------------------------------------------
 
+	/**
+	 * Whether a product's campaign is enabled but not taking reservations yet:
+	 * never started (draft), or started with a future start date.
+	 */
+	public static function campaign_not_open_yet( int $product_id ): bool {
+		if ( 'yes' !== get_post_meta( $product_id, '_wcpr_enabled', true ) ) {
+			return false;
+		}
+		$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
+		if ( WCPR_Campaign_Manager::STATE_DRAFT === $state ) {
+			return true;
+		}
+		if ( WCPR_Campaign_Manager::STATE_ACTIVE === $state ) {
+			$start = (int) get_post_meta( $product_id, '_wcpr_campaign_start', true );
+			return $start && time() < $start;
+		}
+		return false;
+	}
+
+	/**
+	 * @param bool       $purchasable
+	 * @param WC_Product $product
+	 */
+	public static function block_until_campaign_opens( $purchasable, $product ) {
+		if ( ! $purchasable || ! $product instanceof WC_Product ) {
+			return $purchasable;
+		}
+		$product_id = $product->get_parent_id() ?: $product->get_id();
+		return self::campaign_not_open_yet( (int) $product_id ) ? false : $purchasable;
+	}
+
+	public static function render_not_open_notice(): void {
+		global $product;
+		if ( ! $product instanceof WC_Product || ! self::campaign_not_open_yet( $product->get_id() ) ) {
+			return;
+		}
+		$start = (int) get_post_meta( $product->get_id(), '_wcpr_campaign_start', true );
+		echo '<p class="wcpr-not-open">';
+		// Only a started (scheduled) campaign has a real opening date; a draft may never open.
+		if ( $start && time() < $start
+			&& WCPR_Campaign_Manager::STATE_ACTIVE === WCPR_Campaign_Manager::get_campaign_state( $product->get_id() ) ) {
+			printf(
+				/* translators: %s: date reservations open */
+				esc_html__( 'Reservations open on %s.', 'woo-conditional-preorders' ),
+				esc_html( wp_date( get_option( 'date_format' ), $start ) )
+			);
+		} else {
+			esc_html_e( 'Reservations are not open yet.', 'woo-conditional-preorders' );
+		}
+		echo '</p>';
+	}
+
 	public static function render_campaign_box(): void {
 		global $product;
 		if ( ! $product instanceof WC_Product ) {
@@ -779,8 +838,46 @@ class WCPR_Cart_Checkout {
 			wc_add_notice( $message, 'error' );
 		}
 
-		private static function build_terms_text( int $product_id ): string {
-		$custom = get_post_meta( $product_id, '_wcpr_terms_text', true );
+		/**
+	 * The built-in checkout authorization template for a product, with
+	 * {placeholders} (filled in at checkout). The variant follows the campaign's
+	 * settings: deposit or not, deadline or not, and the deadline behaviour.
+	 *
+	 * @param int       $product_id
+	 * @param bool|null $deposit    Whether a deposit is taken; null = from the campaign settings.
+	 */
+	public static function get_default_terms_template( int $product_id, ?bool $deposit = null ): string {
+		$deposit      = null === $deposit ? WCPR_Campaign_Manager::takes_deposit( $product_id ) : $deposit;
+		$has_deadline = (bool) WCPR_Campaign_Manager::get_deadline( $product_id );
+		$keep_open    = 'pending' === ( get_post_meta( $product_id, '_wcpr_deadline_behavior', true ) ?: 'cancel' );
+
+		$intro = $deposit
+			? __( 'I understand this is a preorder. I\'m paying a {deposit} deposit today, and I authorize {store_name} to save my card and charge me the remaining {balance}', 'woo-conditional-preorders' )
+			: __( 'I understand this is a preorder and I won\'t be charged today. I authorize {store_name} to save my card and charge me {amount}', 'woo-conditional-preorders' );
+
+		if ( ! $has_deadline ) {
+			$when    = __( 'once the goal of {goal} is reached.', 'woo-conditional-preorders' );
+			$outcome = $deposit
+				? __( 'If the campaign is cancelled before then, my reservation is cancelled and my deposit is refunded.', 'woo-conditional-preorders' )
+				: __( 'If the campaign is cancelled before then, my reservation is cancelled and I won\'t be charged.', 'woo-conditional-preorders' );
+		} else {
+			$when = __( 'if the goal of {goal} is reached by {deadline}.', 'woo-conditional-preorders' );
+			if ( $keep_open ) {
+				$outcome = $deposit
+					? __( 'If it isn\'t, nothing more is charged automatically and {store_name} will contact me about my reservation.', 'woo-conditional-preorders' )
+					: __( 'If it isn\'t, nothing is charged automatically and {store_name} will contact me about my reservation.', 'woo-conditional-preorders' );
+			} else {
+				$outcome = $deposit
+					? __( 'If it isn\'t, my reservation is cancelled and my deposit is refunded.', 'woo-conditional-preorders' )
+					: __( 'If it isn\'t, my reservation is cancelled and I won\'t be charged.', 'woo-conditional-preorders' );
+			}
+		}
+
+		return $intro . ' ' . $when . ' ' . $outcome;
+	}
+
+	private static function build_terms_text( int $product_id ): string {
+		$custom = (string) get_post_meta( $product_id, '_wcpr_terms_text', true );
 
 		// {amount} resolves to the snapshot total at checkout, or the product price as fallback.
 		$snapshot = self::$snapshot_total > 0 ? self::$snapshot_total
@@ -796,36 +893,16 @@ class WCPR_Cart_Checkout {
 		$deposit_formatted = wc_price( $deposit_value );
 		$balance_formatted = wc_price( $balance_value );
 
-		if ( ! $custom ) {
-			if ( $deposit_value > 0 ) {
-				$custom = sprintf(
-					/* translators: 1: store name, 2: deposit amount, 3: balance amount, 4: goal description, 5: formatted deadline */
-					__( 'I understand this is a conditional preorder. I authorize %1$s to charge a deposit of %2$s today, save my payment method, and charge the remaining balance of %3$s if the preorder goal of %4$s is reached before %5$s. If the goal is not reached, my reservation will be cancelled and my deposit will be refunded.', 'woo-conditional-preorders' ),
-					get_bloginfo( 'name' ),
-					$deposit_formatted,
-					$balance_formatted,
-					self::format_goal_description( $product_id ),
-					self::format_deadline( $product_id )
-				);
-			} else {
-				$custom = sprintf(
-					/* translators: 1: store name, 2: formatted order amount, 3: goal description, 4: formatted deadline */
-					__( 'I understand this is a conditional preorder. I authorize %1$s to verify and save my payment method today and to charge %2$s if the preorder goal of %3$s is reached before %4$s. If the goal is not reached, my reservation will be cancelled and I will not be charged.', 'woo-conditional-preorders' ),
-					get_bloginfo( 'name' ),
-					$amount_formatted,
-					self::format_goal_description( $product_id ),
-					self::format_deadline( $product_id )
-				);
-			}
-		} else {
-			$custom = str_replace(
-				[ '{store_name}', '{goal}', '{deadline}', '{amount}', '{deposit}', '{balance}' ],
-				[ get_bloginfo( 'name' ), self::format_goal_description( $product_id ), self::format_deadline( $product_id ), $amount_formatted, $deposit_formatted, $balance_formatted ],
-				$custom
-			);
+		// Blank field: the built-in template, picked from the deposit actually taken.
+		if ( '' === trim( $custom ) ) {
+			$custom = self::get_default_terms_template( $product_id, $deposit_value > 0 );
 		}
 
-		return $custom;
+		return str_replace(
+			[ '{store_name}', '{goal}', '{deadline}', '{amount}', '{deposit}', '{balance}' ],
+			[ get_bloginfo( 'name' ), self::format_goal_description( $product_id ), self::format_deadline( $product_id ), $amount_formatted, $deposit_formatted, $balance_formatted ],
+			$custom
+		);
 	}
 
 	private static function format_goal_description( int $product_id ): string {
@@ -837,9 +914,10 @@ class WCPR_Cart_Checkout {
 
 		$qty = WCPR_Campaign_Manager::get_goal_quantity( $product_id );
 		$qty_text = sprintf(
-			/* translators: %d: number of reservations */
-			_n( '%d reservation', '%d reservations', $qty, 'woo-conditional-preorders' ),
-			$qty
+			/* translators: 1: goal quantity, 2: goal unit label (plural word) */
+			__( '%1$s %2$s', 'woo-conditional-preorders' ),
+			number_format_i18n( $qty ),
+			WCPR_Campaign_Manager::get_goal_unit_label( $product_id )
 		);
 
 		if ( 'both' === $goal_type ) {
@@ -857,8 +935,8 @@ class WCPR_Cart_Checkout {
 	private static function format_deadline( int $product_id ): string {
 		$ts = WCPR_Campaign_Manager::get_deadline( $product_id );
 		if ( ! $ts ) {
-			return __( 'the campaign deadline', 'woo-conditional-preorders' );
+			return __( 'the end of the campaign', 'woo-conditional-preorders' );
 		}
-		return date_i18n( get_option( 'date_format' ), $ts );
+		return wp_date( get_option( 'date_format' ), $ts );
 	}
 }

@@ -41,7 +41,7 @@ $deadline      = $product_id ? WCPR_Campaign_Manager::get_deadline( $product_id 
 		<?php if ( $deadline ) : ?>
 		<tr>
 			<th><?php esc_html_e( 'Campaign Deadline', 'woo-conditional-preorders' ); ?></th>
-			<td><?php echo esc_html( date_i18n( get_option( 'date_format' ), $deadline ) ); ?></td>
+			<td><?php echo esc_html( wp_date( get_option( 'date_format' ), $deadline ) ); ?></td>
 		</tr>
 		<?php endif; ?>
 	</table>

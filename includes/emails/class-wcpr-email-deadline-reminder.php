@@ -56,28 +56,30 @@ class WCPR_Email_Deadline_Reminder extends WC_Email {
 			$goal_rev = WCPR_Campaign_Manager::get_goal_revenue( $product_id );
 
 			$goal_text = sprintf(
-				/* translators: %1$s: reservation goal, %2$s: revenue goal */
-				__( '%1$s reservations and %2$s', 'woo-conditional-preorders' ),
+				/* translators: %1$s: quantity goal, %2$s: revenue goal, %3$s: goal unit label */
+				__( '%1$s %3$s and %2$s', 'woo-conditional-preorders' ),
 				number_format_i18n( $goal_qty ),
-				wc_price( $goal_rev )
+				wc_price( $goal_rev ),
+				WCPR_Campaign_Manager::get_goal_unit_label( $product_id )
 			);
 
 			$progress_text = sprintf(
-				/* translators: 1: current reservations, 2: quantity goal, 3: current revenue, 4: revenue goal */
-				__( '%1$s / %2$s reservations and %3$s / %4$s', 'woo-conditional-preorders' ),
+				/* translators: 1: current quantity, 2: quantity goal, 3: current revenue, 4: revenue goal, 5: goal unit label */
+				__( '%1$s / %2$s %5$s and %3$s / %4$s', 'woo-conditional-preorders' ),
 				number_format_i18n( $progress['quantity'] ),
 				number_format_i18n( $goal_qty ),
 				wc_price( $progress['revenue'] ),
-				wc_price( $goal_rev )
+				wc_price( $goal_rev ),
+				WCPR_Campaign_Manager::get_goal_unit_label( $product_id )
 			);
 		} else {
-			$goal_text     = number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ) . ' ' . __( 'reservations', 'woo-conditional-preorders' );
+			$goal_text     = number_format_i18n( WCPR_Campaign_Manager::get_goal_quantity( $product_id ) ) . ' ' . WCPR_Campaign_Manager::get_goal_unit_label( $product_id );
 			$progress_text = number_format_i18n( $progress['quantity'] );
 		}
 
 		$this->placeholders['{order_number}']   = $order->get_order_number();
 		$this->placeholders['{campaign_name}']  = WCPR_Campaign_Manager::get_campaign_name( $product_id );
-		$this->placeholders['{deadline}']       = $deadline ? date_i18n( get_option( 'date_format' ), $deadline ) : '';
+		$this->placeholders['{deadline}']       = $deadline ? wp_date( get_option( 'date_format' ), $deadline ) : '';
 		$this->placeholders['{days_remaining}'] = $days_remaining;
 		$this->placeholders['{progress}']       = $progress_text;
 		$this->placeholders['{goal}']           = $goal_text;

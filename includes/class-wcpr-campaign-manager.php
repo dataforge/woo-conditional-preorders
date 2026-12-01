@@ -42,6 +42,7 @@ class WCPR_Campaign_Manager {
 	const CHARGE_LOCK_TTL_SECONDS = 1800;
 
 	public static function init(): void {
+		add_filter( 'woocommerce_duplicate_product_exclude_meta', [ __CLASS__, 'exclude_state_from_duplicate' ] );
 		add_action( 'wcpr_order_reserved', [ __CLASS__, 'on_order_reserved' ], 10, 2 );
 		// Bust progress cache when a reservation changes.
 		add_action( 'wcpr_order_reserved', [ __CLASS__, 'bust_progress_cache' ], 5, 2 );
@@ -55,6 +56,62 @@ class WCPR_Campaign_Manager {
 	// -------------------------------------------------------------------------
 	// Campaign state helpers
 	// -------------------------------------------------------------------------
+
+	/**
+	 * Plural word for what the quantity goal counts, shown with progress numbers
+	 * (e.g. "32 of 50 preorders", "32 of 50 Blu-rays"). Set per campaign.
+	 */
+	public static function get_goal_unit_label( int $product_id ): string {
+		$label = trim( (string) get_post_meta( $product_id, '_wcpr_goal_unit_label', true ) );
+		return '' !== $label ? $label : __( 'preorders', 'woo-conditional-preorders' );
+	}
+
+	/**
+	 * Problems that prevent a draft campaign from starting (empty = OK).
+	 * Shared by the Activate button and starting on product save.
+	 *
+	 * @return string[]
+	 */
+	public static function activation_errors( int $product_id ): array {
+		$goal_type     = self::get_goal_type( $product_id );
+		$goal_quantity = self::get_goal_quantity( $product_id );
+		$goal_revenue  = self::get_goal_revenue( $product_id );
+		$deadline      = self::get_deadline( $product_id );
+		$start         = (int) get_post_meta( $product_id, '_wcpr_campaign_start', true );
+
+		$errors = [];
+		if ( 'revenue' === $goal_type && $goal_revenue <= 0 ) {
+			$errors[] = __( 'A revenue goal greater than zero is required.', 'woo-conditional-preorders' );
+		} elseif ( 'both' === $goal_type && ( $goal_quantity <= 0 || $goal_revenue <= 0 ) ) {
+			$errors[] = __( 'Both a quantity goal and a revenue goal greater than zero are required.', 'woo-conditional-preorders' );
+		} elseif ( 'quantity' === $goal_type && $goal_quantity <= 0 ) {
+			$errors[] = __( 'A quantity goal greater than zero is required.', 'woo-conditional-preorders' );
+		}
+
+		// No deadline is allowed: the campaign then stays open until the goal is
+		// reached (or an admin cancels it).
+		if ( $deadline && $deadline <= time() ) {
+			$errors[] = __( 'The campaign deadline must be in the future, or left blank for no deadline.', 'woo-conditional-preorders' );
+		}
+		if ( $start && $deadline && $start >= $deadline ) {
+			$errors[] = __( 'The campaign start date must be earlier than the deadline.', 'woo-conditional-preorders' );
+		}
+		return $errors;
+	}
+
+	/**
+	 * Duplicated products start as a fresh draft campaign (WooCommerce copies all
+	 * meta otherwise, including a live/funded campaign state).
+	 *
+	 * @param string[] $meta_keys
+	 * @return string[]
+	 */
+	public static function exclude_state_from_duplicate( $meta_keys ) {
+		$meta_keys   = (array) $meta_keys;
+		$meta_keys[] = '_wcpr_campaign_state';
+		$meta_keys[] = '_wcpr_held_for_review';
+		return $meta_keys;
+	}
 
 	public static function get_campaign_state( int $product_id ): string {
 		return get_post_meta( $product_id, '_wcpr_campaign_state', true ) ?: self::STATE_DRAFT;
@@ -226,6 +283,24 @@ class WCPR_Campaign_Manager {
 	 * @param int $product_id
 	 */
 	public static function on_order_reserved( int $order_id, int $product_id ): void {
+		/* translators: %d: order number */
+		self::check_goal_reached( $product_id, sprintf( __( 'order #%d', 'woo-conditional-preorders' ), $order_id ) );
+	}
+
+	/**
+	 * Move an active campaign to goal-met if its goal is reached. Runs when a
+	 * reservation is placed, when the campaign is saved (an admin may lower the
+	 * goal), and hourly — for campaigns without a deadline nothing else would
+	 * catch a missed transition.
+	 *
+	 * @param int    $product_id
+	 * @param string $trigger    For the log.
+	 */
+	public static function check_goal_reached( int $product_id, string $trigger = '' ): void {
+		// A disabled campaign never transitions (and so never schedules a charge).
+		if ( 'yes' !== get_post_meta( $product_id, '_wcpr_enabled', true ) ) {
+			return;
+		}
 		if ( self::STATE_ACTIVE !== self::get_campaign_state( $product_id ) ) {
 			return;
 		}
@@ -246,6 +321,8 @@ class WCPR_Campaign_Manager {
 		try {
 			// Re-read state: another concurrent request may have already transitioned
 			// this campaign between is_goal_met() above and the lock acquisition.
+			// Drop the in-process meta cache first, or this re-read sees the old value.
+			wp_cache_delete( $product_id, 'post_meta' );
 			if ( self::STATE_ACTIVE !== self::get_campaign_state( $product_id ) ) {
 				return;
 			}
@@ -262,7 +339,7 @@ class WCPR_Campaign_Manager {
 			 */
 			do_action( 'wcpr_campaign_goal_reached', $product_id );
 
-			WCPR_Logger::info( sprintf( 'Campaign goal reached for product #%d (triggered by order #%d).', $product_id, $order_id ) );
+			WCPR_Logger::info( sprintf( 'Campaign goal reached for product #%d (triggered by %s).', $product_id, $trigger ?: 'check' ) );
 		} finally {
 			delete_option( $lock_key );
 		}
@@ -332,6 +409,10 @@ class WCPR_Campaign_Manager {
 		// Find products with an active campaign state whose end date has passed.
 		$products = get_posts( [
 			'post_type'      => 'product',
+			// Campaign state decides, not post status. Trashed products still expire
+			// (reservations cancelled, deposits refunded) but are never promoted to
+			// goal-met below, which could trigger an automatic charge.
+			'post_status'    => [ 'publish', 'private', 'draft', 'pending', 'future', 'trash' ],
 			'posts_per_page' => -1,
 			'fields'         => 'ids',
 			'no_found_rows'  => true,
@@ -351,15 +432,122 @@ class WCPR_Campaign_Manager {
 					'compare' => '<',
 					'type'    => 'NUMERIC',
 				],
+				// A blank deadline stored as 0 means "no deadline", never "expired".
+				[
+					'key'     => '_wcpr_campaign_end',
+					'value'   => 0,
+					'compare' => '>',
+					'type'    => 'NUMERIC',
+				],
 			],
 		] );
 
 		foreach ( $products as $product_id ) {
-			self::handle_expired_campaign( (int) $product_id );
+			try {
+				// A trashed (deleted) product is never charged: its campaign ends like a
+				// missed goal — reservations cancelled, deposits refunded.
+				self::handle_expired_campaign( (int) $product_id, 'trash' === get_post_status( (int) $product_id ) );
+			} catch ( \Throwable $e ) {
+				WCPR_Logger::error( sprintf( 'Deadline processing failed for product #%d: %s', (int) $product_id, $e->getMessage() ) );
+			}
+		}
+
+		// Safety net: active campaigns whose goal is already met (e.g. the goal was
+		// lowered, or a goal-met transition failed on checkout). Campaigns without a
+		// deadline have no other sweep. Trashed products are left alone here: never
+		// promote (and possibly auto-charge) a campaign the merchant deleted.
+		$active = get_posts( [
+			'post_type'      => 'product',
+			'post_status'    => [ 'publish', 'private', 'draft', 'pending', 'future' ],
+			'posts_per_page' => -1,
+			'fields'         => 'ids',
+			'no_found_rows'  => true,
+			'meta_query'     => [
+				'relation' => 'AND',
+				[
+					'key'   => '_wcpr_enabled',
+					'value' => 'yes',
+				],
+				[
+					'key'   => '_wcpr_campaign_state',
+					'value' => self::STATE_ACTIVE,
+				],
+			],
+		] );
+		foreach ( $active as $product_id ) {
+			try {
+				self::check_goal_reached( (int) $product_id, 'hourly check' );
+			} catch ( \Throwable $e ) {
+				WCPR_Logger::error( sprintf( 'Goal check failed for product #%d: %s', (int) $product_id, $e->getMessage() ) );
+			}
+		}
+
+		// A goal-met transition that was interrupted after the state change never
+		// scheduled its automatic charge. Re-request it; scheduling is idempotent
+		// (schedule_single_action_if_missing) and charging re-checks state and locks.
+		$goal_met = get_posts( [
+			'post_type'      => 'product',
+			'post_status'    => [ 'publish', 'private', 'draft', 'pending', 'future' ],
+			'posts_per_page' => -1,
+			'fields'         => 'ids',
+			'no_found_rows'  => true,
+			'meta_query'     => [
+				'relation' => 'AND',
+				[
+					'key'   => '_wcpr_enabled',
+					'value' => 'yes',
+				],
+				[
+					'key'   => '_wcpr_campaign_state',
+					'value' => self::STATE_GOAL_MET,
+				],
+			],
+		] );
+		foreach ( $goal_met as $product_id ) {
+			if ( function_exists( 'as_has_scheduled_action' ) && as_has_scheduled_action( 'wcpr_as_charge_campaign', [ 'product_id' => (int) $product_id ], WCPR_AS_GROUP ) ) {
+				continue; // Already queued.
+			}
+			try {
+				WCPR_Cron::maybe_schedule_auto_charge( (int) $product_id );
+			} catch ( \Throwable $e ) {
+				WCPR_Logger::error( sprintf( 'Auto-charge scheduling failed for product #%d: %s', (int) $product_id, $e->getMessage() ) );
+			}
 		}
 	}
 
-	private static function handle_expired_campaign( int $product_id ): void {
+	/**
+	 * Whether checkout actually takes a deposit for this campaign: deposit mode
+	 * with a real deposit configured (otherwise the card is saved and charged in
+	 * full later).
+	 */
+	public static function takes_deposit( int $product_id ): bool {
+		return 'deposit' === self::get_charge_mode( $product_id )
+			&& 'none' !== ( get_post_meta( $product_id, '_wcpr_deposit_type', true ) ?: 'none' )
+			&& (float) get_post_meta( $product_id, '_wcpr_deposit_amount', true ) > 0;
+	}
+
+	/**
+	 * Customer-facing sentence for what happens if the goal is not reached,
+	 * matching the campaign's actual deadline and deadline behaviour.
+	 *
+	 * @param int  $product_id
+	 * @param bool $deposit    Whether a deposit is (or will be) charged up front.
+	 */
+	public static function missed_goal_sentence( int $product_id, bool $deposit ): string {
+		if ( ! self::get_deadline( $product_id ) ) {
+			return $deposit
+				? __( 'If the campaign is cancelled before the goal is reached, your reservation is cancelled and your deposit is refunded.', 'woo-conditional-preorders' )
+				: __( 'If the campaign is cancelled before the goal is reached, your reservation is cancelled and you will not be charged.', 'woo-conditional-preorders' );
+		}
+		if ( 'pending' === ( get_post_meta( $product_id, '_wcpr_deadline_behavior', true ) ?: 'cancel' ) ) {
+			return __( 'If the goal is not reached by the deadline, nothing is charged automatically and the store will contact you about your reservation.', 'woo-conditional-preorders' );
+		}
+		return $deposit
+			? __( 'If the goal is not reached by the deadline, your reservation is cancelled and your deposit is refunded.', 'woo-conditional-preorders' )
+			: __( 'If the goal is not reached by the deadline, your reservation is cancelled and you will not be charged.', 'woo-conditional-preorders' );
+	}
+
+	private static function handle_expired_campaign( int $product_id, bool $product_trashed = false ): void {
 		// Acquire a deadline lock to prevent two concurrent AS workers from both
 		// transitioning the same campaign when the hourly job fires with overlap.
 		$lock_key = '_wcpr_deadline_lock_' . $product_id;
@@ -371,11 +559,12 @@ class WCPR_Campaign_Manager {
 			// Re-read state: another process may have already transitioned this campaign
 			// (e.g. a concurrent reservation that just met the goal) between when the
 			// get_posts() query ran and now. Bail if no longer ACTIVE to avoid double-firing.
+			wp_cache_delete( $product_id, 'post_meta' );
 			if ( self::STATE_ACTIVE !== self::get_campaign_state( $product_id ) ) {
 				return;
 			}
 
-			if ( self::is_goal_met( $product_id ) ) {
+			if ( ! $product_trashed && self::is_goal_met( $product_id ) ) {
 				self::set_campaign_state( $product_id, self::STATE_GOAL_MET );
 				self::transition_reserved_orders_to_goal_met( $product_id );
 				do_action( 'wcpr_campaign_goal_reached', $product_id );
@@ -383,7 +572,7 @@ class WCPR_Campaign_Manager {
 				return;
 			}
 
-			$behavior = get_post_meta( $product_id, '_wcpr_deadline_behavior', true ) ?: 'cancel';
+			$behavior = $product_trashed ? 'cancel' : ( get_post_meta( $product_id, '_wcpr_deadline_behavior', true ) ?: 'cancel' );
 
 			if ( 'cancel' === $behavior ) {
 				self::set_campaign_state( $product_id, self::STATE_FAILED );
@@ -400,6 +589,9 @@ class WCPR_Campaign_Manager {
 				// Expired "pending/manual review" campaigns must not remain ACTIVE because that
 				// creates mixed state semantics (expired by date, yet active by state).
 				self::set_campaign_state( $product_id, self::STATE_CANCELLED );
+				// Marks "ended at the deadline, reservations held for review" (as opposed
+				// to an admin cancelling the campaign, which also uses STATE_CANCELLED).
+				update_post_meta( $product_id, '_wcpr_held_for_review', time() );
 				WCPR_Logger::info( sprintf( 'Campaign deadline passed without goal — moved to cancelled for manual review. Product #%d', $product_id ) );
 			}
 		} finally {

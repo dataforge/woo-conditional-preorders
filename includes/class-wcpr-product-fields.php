@@ -12,6 +12,10 @@ class WCPR_Product_Fields {
 		add_filter( 'woocommerce_product_data_tabs', [ __CLASS__, 'add_product_tab' ] );
 		add_action( 'woocommerce_product_data_panels', [ __CLASS__, 'render_panel' ] );
 		add_action( 'woocommerce_process_product_meta', [ __CLASS__, 'save_fields' ] );
+		// After all product meta is saved: start an enabled draft campaign, and
+		// re-check the goal (an admin may have lowered it below current progress).
+		add_action( 'woocommerce_process_product_meta', [ __CLASS__, 'maybe_start_campaign' ], 98 );
+		add_action( 'woocommerce_process_product_meta', [ __CLASS__, 'recheck_goal' ], 99 );
 		add_action( 'admin_enqueue_scripts', [ __CLASS__, 'enqueue_admin_assets' ] );
 
 		// Variation fields.
@@ -40,13 +44,14 @@ class WCPR_Product_Fields {
 			'wcpr-admin',
 			WCPR_PLUGIN_URL . 'assets/css/admin.css',
 			[],
-			WCPR_VERSION
+			// File time, not just the plugin version, so a changed stylesheet is never served from browser cache.
+			WCPR_VERSION . '.' . (int) @filemtime( WCPR_PLUGIN_DIR . 'assets/css/admin.css' )
 		);
 		wp_enqueue_script(
 			'wcpr-admin-product',
 			WCPR_PLUGIN_URL . 'assets/js/admin-product.js',
 			[ 'jquery' ],
-			WCPR_VERSION,
+			WCPR_VERSION . '.' . (int) @filemtime( WCPR_PLUGIN_DIR . 'assets/js/admin-product.js' ),
 			true
 		);
 	}
@@ -64,13 +69,51 @@ class WCPR_Product_Fields {
 			 * @param int $product_id
 			 */
 			do_action( 'wcpr_product_panel_start', $product_id );
+
+			if ( 'yes' === get_post_meta( $product_id, '_wcpr_enabled', true )
+				&& WCPR_Campaign_Manager::STATE_DRAFT === WCPR_Campaign_Manager::get_campaign_state( $product_id ) ) {
+				$start_errors = get_transient( 'wcpr_start_errors_' . $product_id );
+				echo '<div class="options_group"><p class="form-field" style="background:#fcf9e8;border-left:4px solid #dba617;padding:10px 12px;margin:10px 12px;">';
+				echo '<strong>' . esc_html__( 'Not taking reservations yet.', 'woo-conditional-preorders' ) . '</strong> ';
+				if ( is_array( $start_errors ) && $start_errors ) {
+					esc_html_e( 'The campaign could not start:', 'woo-conditional-preorders' );
+					echo '<br>&bull; ' . implode( '<br>&bull; ', array_map( 'esc_html', $start_errors ) ) . '<br>';
+					esc_html_e( 'Fix this and update the product to start it.', 'woo-conditional-preorders' );
+				} else {
+					esc_html_e( 'Update the product to start the campaign.', 'woo-conditional-preorders' );
+				}
+				echo '</p></div>';
+			} elseif ( 'yes' === get_post_meta( $product_id, '_wcpr_enabled', true )
+				&& in_array( WCPR_Campaign_Manager::get_campaign_state( $product_id ), [ WCPR_Campaign_Manager::STATE_FAILED, WCPR_Campaign_Manager::STATE_CANCELLED, WCPR_Campaign_Manager::STATE_GOAL_MET, WCPR_Campaign_Manager::STATE_CHARGING, WCPR_Campaign_Manager::STATE_FUNDED, WCPR_Campaign_Manager::STATE_COMPLETED ], true ) ) {
+				$wcpr_state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
+				echo '<div class="options_group"><p class="form-field" style="background:#f6f7f7;border-left:4px solid #8c8f94;padding:10px 12px;margin:10px 12px;">';
+				if ( WCPR_Campaign_Manager::STATE_CANCELLED === $wcpr_state && get_post_meta( $product_id, '_wcpr_held_for_review', true ) ) {
+					esc_html_e( 'The deadline passed without reaching the goal and the reservations are held for your review (nothing was charged or cancelled automatically). Manage them under WooCommerce → Woo Conditional Preorders. New orders are paid at checkout as normal purchases.', 'woo-conditional-preorders' );
+				} elseif ( in_array( $wcpr_state, [ WCPR_Campaign_Manager::STATE_FAILED, WCPR_Campaign_Manager::STATE_CANCELLED ], true ) ) {
+					esc_html_e( 'This campaign has ended without reaching its goal. Saving does not restart it; the product now sells normally (paid at checkout).', 'woo-conditional-preorders' );
+				} else {
+					esc_html_e( 'This campaign reached its goal. New orders are paid at checkout as normal purchases.', 'woo-conditional-preorders' );
+				}
+				echo '</p></div>';
+			} elseif ( 'yes' === get_post_meta( $product_id, '_wcpr_enabled', true )
+				&& WCPR_Campaign_Manager::STATE_ACTIVE === WCPR_Campaign_Manager::get_campaign_state( $product_id )
+				&& ! WCPR_Campaign_Manager::is_active( $product_id )
+				&& (int) get_post_meta( $product_id, '_wcpr_campaign_start', true ) > time() ) {
+				echo '<div class="options_group"><p class="form-field" style="background:#f0f6fc;border-left:4px solid #72aee6;padding:10px 12px;margin:10px 12px;">';
+				printf(
+					/* translators: %s: start date/time */
+					esc_html__( 'Campaign scheduled: reservations open on %s.', 'woo-conditional-preorders' ),
+					esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), (int) get_post_meta( $product_id, '_wcpr_campaign_start', true ) ) )
+				);
+				echo '</p></div>';
+			}
 			?>
 			<div class="options_group">
 				<?php
 				woocommerce_wp_checkbox( [
 					'id'          => '_wcpr_enabled',
 					'label'       => __( 'Enable Conditional Preorder', 'woo-conditional-preorders' ),
-					'description' => __( 'Turn this product into a conditional preorder campaign.', 'woo-conditional-preorders' ),
+					'description' => __( 'Turn this product into a conditional preorder campaign. Saving with this ticked starts the campaign if it has not started yet: from the start date, or right away if that is blank. Until it opens, the product cannot be bought.', 'woo-conditional-preorders' ),
 					'value'       => get_post_meta( $product_id, '_wcpr_enabled', true ),
 				] );
 
@@ -96,7 +139,7 @@ class WCPR_Product_Fields {
 						class="short"
 						value="<?php echo esc_attr( self::timestamp_to_datetime_local( get_post_meta( $product_id, '_wcpr_campaign_start', true ) ) ); ?>"
 					/>
-					<span class="description"><?php esc_html_e( 'When reservations open.', 'woo-conditional-preorders' ); ?></span>
+					<span class="description"><?php esc_html_e( 'Optional. Reservations open at this time; leave blank to open as soon as you save.', 'woo-conditional-preorders' ); ?></span>
 				</p>
 
 				<p class="form-field">
@@ -110,7 +153,7 @@ class WCPR_Product_Fields {
 						class="short"
 						value="<?php echo esc_attr( self::timestamp_to_datetime_local( get_post_meta( $product_id, '_wcpr_campaign_end', true ) ) ); ?>"
 					/>
-					<span class="description"><?php esc_html_e( 'Deadline for reaching the goal.', 'woo-conditional-preorders' ); ?></span>
+					<span class="description"><?php esc_html_e( 'Optional deadline for reaching the goal. Leave blank to stay open until the goal is reached (or you cancel the campaign); deadline reminders and automatic cancellation need a deadline.', 'woo-conditional-preorders' ); ?></span>
 				</p>
 			</div>
 
@@ -135,6 +178,15 @@ class WCPR_Product_Fields {
 					'type'              => 'number',
 					'custom_attributes' => [ 'min' => '1', 'step' => '1' ],
 					'value'             => get_post_meta( $product_id, '_wcpr_goal_quantity', true ),
+				] );
+
+				woocommerce_wp_text_input( [
+					'id'          => '_wcpr_goal_unit_label',
+					'label'       => __( 'Goal Unit Label', 'woo-conditional-preorders' ),
+					'description' => __( 'Plural word customers see next to the progress numbers, e.g. "Blu-rays" or "tickets" ("32 of 50 Blu-rays"). Leave blank for "preorders".', 'woo-conditional-preorders' ),
+					'desc_tip'    => true,
+					'placeholder' => __( 'preorders', 'woo-conditional-preorders' ),
+					'value'       => get_post_meta( $product_id, '_wcpr_goal_unit_label', true ),
 				] );
 
 				woocommerce_wp_text_input( [
@@ -184,21 +236,23 @@ class WCPR_Product_Fields {
 
 				woocommerce_wp_select( [
 					'id'      => '_wcpr_charge_trigger',
-					'label'   => __( 'Charge Trigger', 'woo-conditional-preorders' ),
-					'options' => [
-						'manual' => __( 'Wait for me to charge (WooCommerce → Woo Conditional Preorders → Charge Campaign Orders)', 'woo-conditional-preorders' ),
-						'auto'   => __( 'Automatically charge everyone as soon as the goal is met', 'woo-conditional-preorders' ),
+					'label'       => __( 'Charge Trigger', 'woo-conditional-preorders' ),
+					'options'     => [
+						'manual' => __( 'Manual', 'woo-conditional-preorders' ),
+						'auto'   => __( 'Automatic', 'woo-conditional-preorders' ),
 					],
+					'description' => __( 'Manual: nobody is charged until you click Charge Campaign Orders under WooCommerce → Woo Conditional Preorders. Automatic: everyone is charged as soon as the goal is met.', 'woo-conditional-preorders' ),
 					'value'   => get_post_meta( $product_id, '_wcpr_charge_trigger', true ) ?: 'manual',
 				] );
 
 				woocommerce_wp_select( [
 					'id'      => '_wcpr_deadline_behavior',
-					'label'   => __( 'Deadline Behavior', 'woo-conditional-preorders' ),
-					'options' => [
-						'cancel'  => __( 'Cancel all reservations if the goal is not met (nobody is charged; any deposits are refunded)', 'woo-conditional-preorders' ),
-						'pending' => __( 'Keep reservations open and let me decide (nobody is charged or cancelled automatically)', 'woo-conditional-preorders' ),
+					'label'       => __( 'Deadline Behavior', 'woo-conditional-preorders' ),
+					'options'     => [
+						'cancel'  => __( 'Cancel reservations', 'woo-conditional-preorders' ),
+						'pending' => __( 'Keep open for my review', 'woo-conditional-preorders' ),
 					],
+					'description' => __( 'What happens if the deadline passes before the goal is met. Cancel reservations: every reservation is cancelled, nobody is charged and any deposits are refunded. Keep open for my review: nothing is cancelled or charged automatically; you decide. Not used when the campaign has no end date.', 'woo-conditional-preorders' ),
 					'value'   => get_post_meta( $product_id, '_wcpr_deadline_behavior', true ) ?: 'cancel',
 				] );
 				?>
@@ -209,7 +263,7 @@ class WCPR_Product_Fields {
 				woocommerce_wp_checkbox( [
 					'id'          => '_wcpr_reminder_enabled',
 					'label'       => __( 'Enable Deadline Reminders', 'woo-conditional-preorders' ),
-					'description' => __( 'Send reminder emails to customers with active reservations before the deadline.', 'woo-conditional-preorders' ),
+					'description' => __( 'Send reminder emails to customers with active reservations before the deadline (only for campaigns with an end date).', 'woo-conditional-preorders' ),
 					'value'       => get_post_meta( $product_id, '_wcpr_reminder_enabled', true ),
 				] );
 				?>
@@ -285,19 +339,62 @@ class WCPR_Product_Fields {
 					<label for="_wcpr_terms_text">
 						<?php esc_html_e( 'Checkout Terms Text', 'woo-conditional-preorders' ); ?>
 					</label>
+					<?php
+					$wcpr_default_terms = class_exists( 'WCPR_Cart_Checkout' )
+						? WCPR_Cart_Checkout::get_default_terms_template( $product_id )
+						: '';
+					?>
 					<textarea
 						id="_wcpr_terms_text"
 						name="_wcpr_terms_text"
 						rows="4"
 						style="width:100%;"
+						placeholder="<?php echo esc_attr( $wcpr_default_terms ); ?>"
 					><?php echo esc_textarea( get_post_meta( $product_id, '_wcpr_terms_text', true ) ); ?></textarea>
-					<span class="description">
-						<?php esc_html_e( 'Required authorization text shown as a checkbox at checkout. Placeholders: {store_name}, {amount} (order total), {deposit}, {balance}, {goal}, {deadline}.', 'woo-conditional-preorders' ); ?>
+					<span class="description" style="display:block;clear:both;margin-top:6px;">
+						<?php esc_html_e( 'The checkbox customers must tick at checkout. Leave blank to use the default shown, which switches automatically to match the deposit, deadline and deadline behavior. To write your own, you can use these placeholders:', 'woo-conditional-preorders' ); ?>
+						<br><code>{amount}</code> &mdash; <?php esc_html_e( 'the full order total (including any shipping, tax and fees)', 'woo-conditional-preorders' ); ?>
+						<br><code>{deposit}</code> &mdash; <?php esc_html_e( 'what is charged today at checkout (deposit mode only; otherwise zero)', 'woo-conditional-preorders' ); ?>
+						<br><code>{balance}</code> &mdash; <?php esc_html_e( 'what is charged when the goal is met: the total minus any deposit (equals {amount} without a deposit)', 'woo-conditional-preorders' ); ?>
+						<br><code>{goal}</code> &mdash; <?php esc_html_e( 'the goal, e.g. "15 Blu-rays"', 'woo-conditional-preorders' ); ?>
+						<br><code>{deadline}</code> &mdash; <?php esc_html_e( 'the end date', 'woo-conditional-preorders' ); ?>
+						<br><code>{store_name}</code> &mdash; <?php esc_html_e( 'your store name', 'woo-conditional-preorders' ); ?>
 					</span>
 				</p>
 			</div>
 		</div>
 		<?php
+	}
+
+	/**
+	 * Saving the product with "Enable" ticked starts a draft campaign (from its
+	 * start date, or right away if that is blank) — no separate Activate step.
+	 * Problems are stored for the product panel to show; the campaign stays draft.
+	 */
+	public static function maybe_start_campaign( int $product_id ): void {
+		$errors_key = 'wcpr_start_errors_' . $product_id;
+		if ( 'yes' !== get_post_meta( $product_id, '_wcpr_enabled', true )
+			|| WCPR_Campaign_Manager::STATE_DRAFT !== WCPR_Campaign_Manager::get_campaign_state( $product_id ) ) {
+			delete_transient( $errors_key );
+			return;
+		}
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			set_transient( $errors_key, [ __( 'Only a store manager can start a campaign.', 'woo-conditional-preorders' ) ], HOUR_IN_SECONDS );
+			return;
+		}
+		$errors = WCPR_Campaign_Manager::activation_errors( $product_id );
+		if ( $errors ) {
+			set_transient( $errors_key, $errors, HOUR_IN_SECONDS );
+			return;
+		}
+		delete_transient( $errors_key );
+		WCPR_Campaign_Manager::set_campaign_state( $product_id, WCPR_Campaign_Manager::STATE_ACTIVE );
+	}
+
+	public static function recheck_goal( int $product_id ): void {
+		// Settings (e.g. which variations count) may have changed: don't use cached progress.
+		delete_transient( 'wcpr_campaign_progress_' . $product_id );
+		WCPR_Campaign_Manager::check_goal_reached( $product_id, 'settings saved' );
 	}
 
 	public static function save_fields( int $product_id ): void {
@@ -312,6 +409,7 @@ class WCPR_Product_Fields {
 		$text_fields = [
 			'_wcpr_campaign_name',
 			'_wcpr_button_text',
+			'_wcpr_goal_unit_label',
 		];
 		foreach ( $text_fields as $key ) {
 			if ( isset( $_POST[ $key ] ) ) {
