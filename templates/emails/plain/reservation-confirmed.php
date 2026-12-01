@@ -36,6 +36,9 @@ if ( $deposit_paid > 0 ) {
 	echo esc_html__( 'Your conditional preorder reservation has been confirmed. Your payment method has been verified and saved, but you will not be charged today.', 'woo-conditional-preorders' ) . "\n\n";
 }
 
+/** This action is documented in templates/emails/reservation-confirmed.php */
+do_action( 'wcpr_email_reservation_confirmed_after_intro', $order, $product_id, true );
+
 $goal_type     = WCPR_Campaign_Manager::get_goal_type( $product_id );
 $goal_quantity = WCPR_Campaign_Manager::get_goal_quantity( $product_id );
 $goal_revenue  = WCPR_Campaign_Manager::get_goal_revenue( $product_id );

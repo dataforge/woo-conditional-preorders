@@ -56,6 +56,15 @@ class WCPR_Product_Fields {
 		$product_id = absint( $post->ID );
 		?>
 		<div id="wcpr_conditional_preorder_data" class="panel woocommerce_options_panel">
+			<?php
+			/**
+			 * Fires at the top of the Conditional Preorder product panel. Lets other
+			 * plugins explain how they interact with the campaign for this product.
+			 *
+			 * @param int $product_id
+			 */
+			do_action( 'wcpr_product_panel_start', $product_id );
+			?>
 			<div class="options_group">
 				<?php
 				woocommerce_wp_checkbox( [
@@ -121,7 +130,7 @@ class WCPR_Product_Fields {
 				woocommerce_wp_text_input( [
 					'id'                => '_wcpr_goal_quantity',
 					'label'             => __( 'Minimum Quantity', 'woo-conditional-preorders' ),
-					'description'       => __( 'Minimum number of reservations required.', 'woo-conditional-preorders' ),
+					'description'       => __( 'Copies reserved needed to reach the goal. Counts copies, not orders: an order for 2 counts as 2.', 'woo-conditional-preorders' ),
 					'desc_tip'          => true,
 					'type'              => 'number',
 					'custom_attributes' => [ 'min' => '1', 'step' => '1' ],
@@ -177,8 +186,8 @@ class WCPR_Product_Fields {
 					'id'      => '_wcpr_charge_trigger',
 					'label'   => __( 'Charge Trigger', 'woo-conditional-preorders' ),
 					'options' => [
-						'manual' => __( 'Require admin approval before charging', 'woo-conditional-preorders' ),
-						'auto'   => __( 'Automatically charge when goal is met', 'woo-conditional-preorders' ),
+						'manual' => __( 'Wait for me to charge (WooCommerce → Woo Conditional Preorders → Charge Campaign Orders)', 'woo-conditional-preorders' ),
+						'auto'   => __( 'Automatically charge everyone as soon as the goal is met', 'woo-conditional-preorders' ),
 					],
 					'value'   => get_post_meta( $product_id, '_wcpr_charge_trigger', true ) ?: 'manual',
 				] );
@@ -187,8 +196,8 @@ class WCPR_Product_Fields {
 					'id'      => '_wcpr_deadline_behavior',
 					'label'   => __( 'Deadline Behavior', 'woo-conditional-preorders' ),
 					'options' => [
-						'cancel'  => __( 'Cancel reservations if goal is not met', 'woo-conditional-preorders' ),
-						'pending' => __( 'Leave campaign pending for manual review', 'woo-conditional-preorders' ),
+						'cancel'  => __( 'Cancel all reservations if the goal is not met (nobody is charged; any deposits are refunded)', 'woo-conditional-preorders' ),
+						'pending' => __( 'Keep reservations open and let me decide (nobody is charged or cancelled automatically)', 'woo-conditional-preorders' ),
 					],
 					'value'   => get_post_meta( $product_id, '_wcpr_deadline_behavior', true ) ?: 'cancel',
 				] );

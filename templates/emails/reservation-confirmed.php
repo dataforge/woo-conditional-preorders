@@ -46,6 +46,16 @@ $balance_due    = max( 0.0, $reserved_total - $deposit_paid );
 		<?php esc_html_e( 'Your conditional preorder reservation has been confirmed. Your payment method has been verified and saved, but you will not be charged today.', 'woo-conditional-preorders' ); ?>
 	</p>
 <?php endif; ?>
+<?php
+/**
+ * Fires after the reservation-confirmed email's intro.
+ *
+ * @param WC_Order $order
+ * @param int      $product_id
+ * @param bool     $plain_text
+ */
+do_action( 'wcpr_email_reservation_confirmed_after_intro', $order, $product_id, false );
+?>
 
 <h2><?php esc_html_e( 'Reservation Details', 'woo-conditional-preorders' ); ?></h2>
 

@@ -165,4 +165,14 @@ $charge_mode = $charge_mode ?? WCPR_Campaign_Manager::get_charge_mode( (int) $pr
 			: esc_html__( 'Your payment method will be verified and saved today. You will only be charged if the campaign reaches its goal before the deadline.', 'woo-conditional-preorders' );
 		?>
 	</p>
+	<?php
+	/**
+	 * Fires after the campaign box's payment notice, for add-ons that deliver
+	 * something once the campaign charges (e.g. digital access).
+	 *
+	 * @param int    $product_id
+	 * @param string $charge_mode
+	 */
+	do_action( 'wcpr_campaign_box_after_notice', (int) $product_id, $charge_mode );
+	?>
 </div>
