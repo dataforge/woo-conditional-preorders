@@ -3,7 +3,7 @@
  * Plugin Name: Woo Conditional Preorders
  * Plugin URI:  https://video.dataforge.us
  * Description: Conditional preorder campaigns for WooCommerce. Customers reserve a product; payment is only charged if the campaign goal is met before the deadline.
- * Version:     1.0.6
+ * Version:     1.0.7
  * Requires at least: 5.8
  * Requires PHP: 7.4
  * Author:      Dataforge

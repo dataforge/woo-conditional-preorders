@@ -183,9 +183,9 @@ class WCPR_Product_Fields {
 				woocommerce_wp_text_input( [
 					'id'          => '_wcpr_progress_alerts',
 					'label'       => __( 'Almost-there emails at (% of goal)', 'woo-conditional-preorders' ),
-					'description' => __( 'Email everyone who has reserved when the campaign reaches these percentages of its goal, as a heads-up that they will be charged once it is met (e.g. "90, 95"). Each goes out once. Leave blank for none. A "goal reached" email always goes out when the goal is met.', 'woo-conditional-preorders' ),
-					'placeholder' => '90, 95',
-					'value'       => metadata_exists( 'post', $product_id, '_wcpr_progress_alerts' ) ? get_post_meta( $product_id, '_wcpr_progress_alerts', true ) : '90, 95',
+					'description' => __( 'Email everyone who has reserved when the campaign reaches these percentages of its goal, as a heads-up that they will be charged once it is met (e.g. "80, 90"). Each goes out once. Leave blank for none. A "goal reached" email always goes out when the goal is met.', 'woo-conditional-preorders' ),
+					'placeholder' => '80, 90',
+					'value'       => metadata_exists( 'post', $product_id, '_wcpr_progress_alerts' ) ? get_post_meta( $product_id, '_wcpr_progress_alerts', true ) : '80, 90',
 				] );
 
 				woocommerce_wp_text_input( [

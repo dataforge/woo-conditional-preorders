@@ -116,12 +116,12 @@ class WCPR_Campaign_Manager {
 
 	/**
 	 * Percentages of the goal at which backers get an "almost there" email.
-	 * Saved blank = off; never saved = off (the form defaults to 90, 95).
+	 * Saved blank = off; never saved = off (the form defaults to 80, 90).
 	 *
 	 * @return int[]
 	 */
 	public static function get_progress_alert_thresholds( int $product_id ): array {
-		// Not saved yet: no alerts. New campaigns get "90, 95" from the product form
+		// Not saved yet: no alerts. New campaigns get "80, 90" from the product form
 		// on their first save; campaigns from before this setting start once saved,
 		// so nobody is emailed before the store has seen the setting.
 		if ( ! metadata_exists( 'post', $product_id, '_wcpr_progress_alerts' ) ) {
