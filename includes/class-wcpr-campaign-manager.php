@@ -110,7 +110,109 @@ class WCPR_Campaign_Manager {
 		$meta_keys   = (array) $meta_keys;
 		$meta_keys[] = '_wcpr_campaign_state';
 		$meta_keys[] = '_wcpr_held_for_review';
+		$meta_keys[] = '_wcpr_progress_alerts_sent';
 		return $meta_keys;
+	}
+
+	/**
+	 * Percentages of the goal at which backers get an "almost there" email.
+	 * Saved blank = off; never saved = off (the form defaults to 90, 95).
+	 *
+	 * @return int[]
+	 */
+	public static function get_progress_alert_thresholds( int $product_id ): array {
+		// Not saved yet: no alerts. New campaigns get "90, 95" from the product form
+		// on their first save; campaigns from before this setting start once saved,
+		// so nobody is emailed before the store has seen the setting.
+		if ( ! metadata_exists( 'post', $product_id, '_wcpr_progress_alerts' ) ) {
+			return [];
+		}
+		return self::parse_progress_thresholds( (string) get_post_meta( $product_id, '_wcpr_progress_alerts', true ) );
+	}
+
+	/** @return int[] Whole percentages 1–99, unique, ascending. */
+	public static function parse_progress_thresholds( string $raw ): array {
+		// Commas/spaces separate values; only a dot is a decimal point ("92.5" -> 93).
+		preg_match_all( '/\d+(?:\.\d+)?/', $raw, $m );
+		$values = array_filter( array_map( function ( $n ) {
+			return (int) round( (float) $n );
+		}, $m[0] ), function ( $v ) {
+			return $v >= 1 && $v <= 99;
+		} );
+		$values = array_values( array_unique( $values ) );
+		sort( $values );
+		return $values;
+	}
+
+	/**
+	 * Fire wcpr_campaign_progress_alert once for the highest newly crossed
+	 * threshold (crossing several at once sends one email, not several).
+	 */
+	/** @return int[] Thresholds already emailed for this campaign. */
+	private static function get_sent_progress_alerts( int $product_id ): array {
+		$sent = get_post_meta( $product_id, '_wcpr_progress_alerts_sent', true );
+		return is_array( $sent ) ? array_values( array_filter( array_map( 'intval', $sent ) ) ) : [];
+	}
+
+	public static function maybe_send_progress_alerts( int $product_id ): void {
+		$thresholds = self::get_progress_alert_thresholds( $product_id );
+		if ( ! $thresholds ) {
+			return;
+		}
+		$pct = self::get_progress_percent( $product_id );
+		if ( $pct >= 100 ) {
+			return; // The goal-reached email covers it.
+		}
+		$sent    = self::get_sent_progress_alerts( $product_id );
+		$crossed = array_values( array_filter( $thresholds, function ( $t ) use ( $pct, $sent ) {
+			return $t <= $pct && ! in_array( $t, $sent, true );
+		} ) );
+		if ( ! $crossed ) {
+			return;
+		}
+
+		$lock_key = '_wcpr_progress_alert_lock_' . $product_id;
+		if ( ! self::acquire_timed_lock( $lock_key, self::LOCK_TTL_SECONDS ) ) {
+			return;
+		}
+		try {
+			wp_cache_delete( $product_id, 'post_meta' );
+			$sent    = self::get_sent_progress_alerts( $product_id );
+			$crossed = array_values( array_diff( $crossed, $sent ) );
+			if ( ! $crossed ) {
+				return;
+			}
+			update_post_meta( $product_id, '_wcpr_progress_alerts_sent', array_values( array_unique( array_merge( $sent, $crossed ) ) ) );
+
+			/**
+			 * Fires when a campaign crosses an "almost there" percentage of its goal.
+			 *
+			 * @param int $product_id
+			 * @param int $threshold  Highest percentage newly crossed.
+			 */
+			do_action( 'wcpr_campaign_progress_alert', $product_id, (int) max( $crossed ) );
+			WCPR_Logger::info( sprintf( 'Campaign #%d reached %d%% of its goal: almost-there emails sent.', $product_id, max( $crossed ) ) );
+		} finally {
+			delete_option( $lock_key );
+		}
+	}
+
+	/**
+	 * Mark thresholds the campaign has already passed as sent, without emailing
+	 * (used when the setting is saved, so editing it never triggers old alerts).
+	 */
+	public static function mark_passed_progress_alerts( int $product_id ): void {
+		if ( self::STATE_ACTIVE !== self::get_campaign_state( $product_id ) ) {
+			return;
+		}
+		delete_transient( 'wcpr_campaign_progress_' . $product_id );
+		$pct    = self::get_progress_percent( $product_id );
+		$passed = array_filter( self::get_progress_alert_thresholds( $product_id ), function ( $t ) use ( $pct ) {
+			return $t <= $pct;
+		} );
+		if ( $passed ) {
+			update_post_meta( $product_id, '_wcpr_progress_alerts_sent', array_values( array_unique( array_merge( self::get_sent_progress_alerts( $product_id ), $passed ) ) ) );
+		}
 	}
 
 	public static function get_campaign_state( int $product_id ): string {
@@ -304,6 +406,8 @@ class WCPR_Campaign_Manager {
 		if ( self::STATE_ACTIVE !== self::get_campaign_state( $product_id ) ) {
 			return;
 		}
+
+		self::maybe_send_progress_alerts( $product_id );
 
 		if ( ! self::is_goal_met( $product_id ) ) {
 			return;
@@ -669,7 +773,7 @@ class WCPR_Campaign_Manager {
 	 * @param int    $ttl_seconds
 	 * @return bool
 	 */
-	private static function acquire_timed_lock( string $lock_key, int $ttl_seconds ): bool {
+	public static function acquire_timed_lock( string $lock_key, int $ttl_seconds ): bool {
 		$now = time();
 		if ( add_option( $lock_key, $now, '', 'no' ) ) {
 			return true;

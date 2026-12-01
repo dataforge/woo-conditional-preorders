@@ -158,6 +158,13 @@ class WCPR_Cron {
 	}
 
 	public static function as_charge_campaign( int $product_id ): void {
+		// Make sure every backer has had the "goal reached" email before charging.
+		if ( class_exists( 'WCPR_Emails' ) && ! WCPR_Emails::send_pending_goal_reached( $product_id ) ) {
+			// Emails still being sent (or a crashed send's lock): charge a bit later.
+			as_schedule_single_action( time() + 120, 'wcpr_as_charge_campaign', [ 'product_id' => $product_id ], WCPR_AS_GROUP );
+			WCPR_Logger::info( sprintf( 'Campaign #%d: goal-reached emails still sending; charge postponed 2 minutes.', $product_id ) );
+			return;
+		}
 		WCPR_Payment_Manager::charge_campaign( $product_id );
 	}
 

@@ -66,9 +66,19 @@ class WCPR_Order_Statuses {
 		if ( $order instanceof WC_Order && 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
 			return $statuses;
 		}
+		// Locked once the goal is met (the store can always cancel). Before that, or if
+		// the campaign is held for review / its product was deleted, customers can.
+		if ( $order instanceof WC_Order ) {
+			$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+			$locked     = [ WCPR_Campaign_Manager::STATE_GOAL_MET, WCPR_Campaign_Manager::STATE_CHARGING, WCPR_Campaign_Manager::STATE_FUNDED, WCPR_Campaign_Manager::STATE_COMPLETED ];
+			if ( $product_id && in_array( WCPR_Campaign_Manager::get_campaign_state( $product_id ), $locked, true ) ) {
+				return $statuses;
+			}
+		}
+		// Not 'wcpr-goal-met': once the goal is reached the pledge is committed and
+		// everyone is charged (the store can still cancel from the admin).
 		return array_merge( $statuses, [
 			'wcpr-reserved',
-			'wcpr-goal-met',
 			'wcpr-charge-fail',
 		] );
 	}

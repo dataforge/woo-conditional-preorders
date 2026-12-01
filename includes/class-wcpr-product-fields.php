@@ -181,6 +181,14 @@ class WCPR_Product_Fields {
 				] );
 
 				woocommerce_wp_text_input( [
+					'id'          => '_wcpr_progress_alerts',
+					'label'       => __( 'Almost-there emails at (% of goal)', 'woo-conditional-preorders' ),
+					'description' => __( 'Email everyone who has reserved when the campaign reaches these percentages of its goal, as a heads-up that they will be charged once it is met (e.g. "90, 95"). Each goes out once. Leave blank for none. A "goal reached" email always goes out when the goal is met.', 'woo-conditional-preorders' ),
+					'placeholder' => '90, 95',
+					'value'       => metadata_exists( 'post', $product_id, '_wcpr_progress_alerts' ) ? get_post_meta( $product_id, '_wcpr_progress_alerts', true ) : '90, 95',
+				] );
+
+				woocommerce_wp_text_input( [
 					'id'          => '_wcpr_goal_unit_label',
 					'label'       => __( 'Goal Unit Label', 'woo-conditional-preorders' ),
 					'description' => __( 'Plural word customers see next to the progress numbers, e.g. "Blu-rays" or "tickets" ("32 of 50 Blu-rays"). Leave blank for "preorders".', 'woo-conditional-preorders' ),
@@ -394,6 +402,12 @@ class WCPR_Product_Fields {
 	public static function recheck_goal( int $product_id ): void {
 		// Settings (e.g. which variations count) may have changed: don't use cached progress.
 		delete_transient( 'wcpr_campaign_progress_' . $product_id );
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- verified by WooCommerce before this hook.
+		if ( isset( $_POST['_wcpr_progress_alerts'] ) ) {
+			// After all fields (incl. the goal) are saved: thresholds a running campaign
+			// has already passed are marked done, so editing never sends old alerts.
+			WCPR_Campaign_Manager::mark_passed_progress_alerts( $product_id );
+		}
 		WCPR_Campaign_Manager::check_goal_reached( $product_id, 'settings saved' );
 	}
 
@@ -415,6 +429,10 @@ class WCPR_Product_Fields {
 			if ( isset( $_POST[ $key ] ) ) {
 				update_post_meta( $product_id, $key, sanitize_text_field( wp_unslash( $_POST[ $key ] ) ) );
 			}
+		}
+
+		if ( isset( $_POST['_wcpr_progress_alerts'] ) ) {
+			update_post_meta( $product_id, '_wcpr_progress_alerts', implode( ', ', WCPR_Campaign_Manager::parse_progress_thresholds( sanitize_text_field( wp_unslash( $_POST['_wcpr_progress_alerts'] ) ) ) ) );
 		}
 
 		$terms_text = isset( $_POST['_wcpr_terms_text'] ) ? wp_kses_post( wp_unslash( $_POST['_wcpr_terms_text'] ) ) : '';
