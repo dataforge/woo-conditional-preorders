@@ -13,13 +13,13 @@ class WCPR_Campaign_Manager {
 	const COUNTABLE_STATUSES = [
 		'wcpr-reserved',
 		'wcpr-goal-met',
-		'wcpr-charge-pending',
-		'wcpr-charge-failed',
+		'wcpr-charging',
+		'wcpr-charge-fail',
 		'processing',
 		'completed',
 	];
 
-	/** Statuses eligible for a fresh charge batch (excludes wcpr-charge-pending to prevent double-charging interrupted batches). */
+	/** Statuses eligible for a fresh charge batch (excludes wcpr-charging to prevent double-charging interrupted batches). */
 	const CHARGEABLE_STATUSES = [
 		'wcpr-reserved',
 		'wcpr-goal-met',
@@ -286,11 +286,18 @@ class WCPR_Campaign_Manager {
 			return;
 		}
 
-		if ( ! in_array( $from, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ], true ) ) {
+		if ( ! in_array( $from, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ], true ) ) {
 			return;
 		}
 
 		if ( ! $product_id ) {
+			return;
+		}
+
+		// A charged order can carry a pre-charge "from" status (e.g. reverted by a
+		// stale edit screen). Cancelling it is a normal paid-order cancel, not a
+		// reservation cancel: no deposit refund, no reservation-cancelled event.
+		if ( 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
 			return;
 		}
 
@@ -416,12 +423,12 @@ class WCPR_Campaign_Manager {
 	}
 
 	private static function cancel_reserved_orders( int $product_id ): void {
-		$statuses = [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ];
+		$statuses = [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ];
 		$orders   = self::query_orders_by_campaign( $product_id, $statuses );
 
 		foreach ( $orders as $order ) {
 			WCPR_Cron::cancel_scheduled_order_charge( $order->get_id() );
-			$order->set_status( 'wcpr-campaign-failed' );
+			$order->set_status( 'wcpr-camp-failed' );
 			$order->add_order_note( __( 'Preorder campaign deadline passed without reaching the goal. Reservation cancelled.', 'woo-conditional-preorders' ) );
 			$order->save();
 
@@ -529,7 +536,7 @@ class WCPR_Campaign_Manager {
 
 	/**
 	 * Returns orders eligible for a new charge batch.
-	 * Excludes wcpr-charge-pending to prevent double-charging if a prior batch was interrupted.
+	 * Excludes wcpr-charging to prevent double-charging if a prior batch was interrupted.
 	 *
 	 * @return WC_Order[]
 	 */

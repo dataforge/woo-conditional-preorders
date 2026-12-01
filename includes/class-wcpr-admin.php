@@ -449,44 +449,49 @@ class WCPR_Admin {
 
 		$orders           = [];
 		$locked_order_ids = [];
-		$page             = 1;
-		$limit            = 100;
 
 		try {
-			do {
-				$batch = wc_get_orders( [
-					'status'     => [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ],
-					'limit'      => $limit,
-					'paged'      => $page,
-					'return'     => 'objects',
-					'meta_query' => [
-						[
-							'key'   => '_wcpr_campaign_product_id',
-							'value' => $product_id,
-						],
+			// Snapshot IDs first: repairs below move orders out of the queried
+			// statuses, which would shift offset paging and skip reservations.
+			$order_ids = wc_get_orders( [
+				'status'     => [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ],
+				'limit'      => -1,
+				'return'     => 'ids',
+				'meta_query' => [
+					[
+						'key'   => '_wcpr_campaign_product_id',
+						'value' => $product_id,
 					],
-				] );
+				],
+			] );
 
-				foreach ( $batch as $order ) {
-					if ( ! $order instanceof WC_Order ) {
-						continue;
+			foreach ( $order_ids as $order_id ) {
+				$order_id = (int) $order_id;
+				if ( ! WCPR_Payment_Manager::acquire_order_charge_lock( $order_id ) ) {
+					foreach ( $locked_order_ids as $locked_order_id ) {
+						WCPR_Payment_Manager::release_order_charge_lock( $locked_order_id );
 					}
-
-					$order_id = $order->get_id();
-					if ( ! WCPR_Payment_Manager::acquire_order_charge_lock( $order_id ) ) {
-						foreach ( $locked_order_ids as $locked_order_id ) {
-							WCPR_Payment_Manager::release_order_charge_lock( $locked_order_id );
-						}
-						WCPR_Campaign_Manager::release_charge_lock( $product_id );
-						wp_die( esc_html__( 'One or more reservation orders are currently being charged. Please wait for the charge attempt to finish before cancelling.', 'woo-conditional-preorders' ) );
-					}
-
-					$locked_order_ids[] = $order_id;
-					$orders[]           = $order;
+					WCPR_Campaign_Manager::release_charge_lock( $product_id );
+					wp_die( esc_html__( 'One or more reservation orders are currently being charged. Please wait for the charge attempt to finish before cancelling.', 'woo-conditional-preorders' ) );
 				}
 
-				$page++;
-			} while ( count( $batch ) === $limit );
+				$locked_order_ids[] = $order_id;
+
+				// Re-read under the lock: a charge may have completed between the query
+				// and acquiring the lock. Cancelling the stale copy would overwrite a
+				// charged processing order (and revoke its digital access).
+				$order = wc_get_order( $order_id );
+				if ( $order && 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
+					WCPR_Payment_Manager::repair_charged_order_status_unlocked( $order );
+					continue;
+				}
+				if ( ! $order
+					|| ! in_array( $order->get_status(), [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ], true )
+				) {
+					continue;
+				}
+				$orders[] = $order;
+			}
 
 			WCPR_Campaign_Manager::set_campaign_state( $product_id, WCPR_Campaign_Manager::STATE_CANCELLED );
 			WCPR_Cron::cancel_scheduled_campaign_charge( $product_id );
@@ -811,15 +816,15 @@ class WCPR_Admin {
 			true
 		);
 
-		if ( 'wcpr-charge-failed' === $status && $can_retry ) {
+		if ( 'wcpr-charge-fail' === $status && $can_retry ) {
 			$actions['wcpr_retry_charge'] = __( 'Retry Conditional Preorder Charge', 'woo-conditional-preorders' );
 		}
 
-		if ( in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ], true ) ) {
+		if ( in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ], true ) ) {
 			$actions['wcpr_cancel_reservation'] = __( 'Cancel Conditional Preorder Reservation', 'woo-conditional-preorders' );
 		}
 
-		if ( 'wcpr-charge-failed' === $status && $can_update_payment ) {
+		if ( 'wcpr-charge-fail' === $status && $can_update_payment ) {
 			$actions['wcpr_send_payment_update_email'] = __( 'Send Payment Update Email', 'woo-conditional-preorders' );
 		}
 
@@ -853,6 +858,22 @@ class WCPR_Admin {
 		}
 
 		try {
+			// Re-read under the lock: the edit screen's order object can be stale (a
+			// charge may have completed since the page loaded). The status alone isn't
+			// trustworthy here — WooCommerce saves the posted, possibly stale, status
+			// from the form before order actions run — so check the charge flag too.
+			if ( $order_id ) {
+				$order = wc_get_order( $order_id ) ?: $order;
+			}
+			if ( 'yes' === $order->get_meta( '_wcpr_charge_succeeded' )
+				|| ! in_array( $order->get_status(), [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ], true )
+			) {
+				$order->add_order_note( __( 'Reservation was not cancelled: this order has already been charged or is no longer an active reservation. Refund it instead if needed.', 'woo-conditional-preorders' ) );
+				// If it is charged but its status was reverted (stale edit screen), put it back.
+				WCPR_Payment_Manager::repair_charged_order_status_unlocked( $order );
+				return;
+			}
+
 			if ( $order_id ) {
 				WCPR_Cron::cancel_scheduled_order_charge( $order_id );
 			}

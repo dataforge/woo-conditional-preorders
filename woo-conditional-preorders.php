@@ -3,7 +3,7 @@
  * Plugin Name: Woo Conditional Preorders
  * Plugin URI:  https://video.dataforge.us
  * Description: Conditional preorder campaigns for WooCommerce. Customers reserve a product; payment is only charged if the campaign goal is met before the deadline.
- * Version:     1.0.2
+ * Version:     1.0.3
  * Requires at least: 5.8
  * Requires PHP: 7.4
  * Author:      Dataforge
@@ -25,7 +25,7 @@ if ( ! function_exists( 'get_file_data' ) ) {
 $wcpr_plugin_header = get_file_data( __FILE__, [ 'Version' => 'Version' ] );
 
 define( 'WCPR_VERSION', $wcpr_plugin_header['Version'] ?: '0.0.0' );
-define( 'WCPR_DB_VERSION', '1.0.0' );
+define( 'WCPR_DB_VERSION', '1.0.1' );
 define( 'WCPR_PLUGIN_FILE', __FILE__ );
 define( 'WCPR_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
 define( 'WCPR_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
@@ -63,7 +63,9 @@ function wcpr_activate(): void {
 	// call this explicitly here rather than relying on WCPR_Payment_Update::init().
 	add_rewrite_endpoint( 'wcpr-update-payment', EP_ROOT | EP_PAGES );
 
-	update_option( '_wcpr_db_version', WCPR_DB_VERSION );
+	// add_option: never overwrite an existing install's version, or a reactivation
+	// would skip pending migrations (maybe_run_migrations() runs them on load).
+	add_option( '_wcpr_db_version', WCPR_DB_VERSION );
 	if ( ! get_option( '_wcpr_installed_at' ) ) {
 		update_option( '_wcpr_installed_at', time() );
 	}

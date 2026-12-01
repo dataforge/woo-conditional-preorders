@@ -8,7 +8,7 @@ class WCPR_Order_Statuses {
 	public static function init(): void {
 		add_action( 'init', [ __CLASS__, 'register_statuses' ] );
 		add_filter( 'wc_order_statuses', [ __CLASS__, 'add_to_wc_statuses' ] );
-		add_filter( 'woocommerce_valid_order_statuses_for_cancel', [ __CLASS__, 'add_cancellable_statuses' ] );
+		add_filter( 'woocommerce_valid_order_statuses_for_cancel', [ __CLASS__, 'add_cancellable_statuses' ], 10, 2 );
 	}
 
 	public static function register_statuses(): void {
@@ -60,27 +60,37 @@ class WCPR_Order_Statuses {
 	 * @param string[] $statuses
 	 * @return string[]
 	 */
-	public static function add_cancellable_statuses( array $statuses ): array {
+	public static function add_cancellable_statuses( array $statuses, $order = null ): array {
+		// A charged order can sit in a reservation status if its status was reverted
+		// (e.g. a stale edit screen); it must not be cancellable as a reservation.
+		if ( $order instanceof WC_Order && 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
+			return $statuses;
+		}
 		return array_merge( $statuses, [
 			'wcpr-reserved',
 			'wcpr-goal-met',
-			'wcpr-charge-failed',
+			'wcpr-charge-fail',
 		] );
 	}
 
 	/**
 	 * Returns status slug (without wc- prefix) => label pairs.
 	 *
+	 * Slugs MUST be 17 characters or fewer: WooCommerce stores them with a
+	 * "wc-" prefix in varchar(20) columns (wc_orders.status / posts.post_status).
+	 * A longer slug is truncated (non-strict MySQL) or rejected (strict mode),
+	 * leaving orders in an unregistered status.
+	 *
 	 * @return array<string,string>
 	 */
 	public static function get_statuses(): array {
 		return [
-			'wcpr-reserved'        => __( 'Preorder Reserved', 'woo-conditional-preorders' ),
-			'wcpr-goal-met'        => __( 'Preorder Goal Met', 'woo-conditional-preorders' ),
-			'wcpr-charge-pending'  => __( 'Preorder Charge Pending', 'woo-conditional-preorders' ),
-			'wcpr-charge-failed'   => __( 'Preorder Charge Failed', 'woo-conditional-preorders' ),
-			'wcpr-campaign-failed' => __( 'Preorder Campaign Failed', 'woo-conditional-preorders' ),
-			'wcpr-cancelled'       => __( 'Preorder Cancelled', 'woo-conditional-preorders' ),
+			'wcpr-reserved'    => __( 'Preorder Reserved', 'woo-conditional-preorders' ),
+			'wcpr-goal-met'    => __( 'Preorder Goal Met', 'woo-conditional-preorders' ),
+			'wcpr-charging'    => __( 'Preorder Charge Pending', 'woo-conditional-preorders' ),
+			'wcpr-charge-fail' => __( 'Preorder Charge Failed', 'woo-conditional-preorders' ),
+			'wcpr-camp-failed' => __( 'Preorder Campaign Failed', 'woo-conditional-preorders' ),
+			'wcpr-cancelled'   => __( 'Preorder Cancelled', 'woo-conditional-preorders' ),
 		];
 	}
 }

@@ -484,7 +484,7 @@ class WCPR_Cart_Checkout {
 		}
 
 		// Guard: already reserved (woocommerce_payment_complete can fire more than once).
-		$already_reserved = [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ];
+		$already_reserved = [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ];
 		if ( in_array( $order->get_status(), $already_reserved, true ) ) {
 			return;
 		}
@@ -515,7 +515,7 @@ class WCPR_Cart_Checkout {
 					'_wcpr_charge_attempts',
 					( (int) $order->get_meta( '_wcpr_charge_attempts' ) ) + 1
 				);
-				$order->set_status( 'wcpr-charge-failed' );
+				$order->set_status( 'wcpr-charge-fail' );
 				$order->add_order_note( esc_html__( 'Preorder payment verification failed. A saved customer and payment method were not attached to the order.', 'woo-conditional-preorders' ) );
 				$order->save();
 				do_action( 'wcpr_send_payment_failed_email', $order );
@@ -575,7 +575,7 @@ class WCPR_Cart_Checkout {
 			return;
 		}
 
-		if ( in_array( $from, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ], true ) ) {
+		if ( in_array( $from, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ], true ) ) {
 			return;
 		}
 
@@ -668,11 +668,11 @@ class WCPR_Cart_Checkout {
 		$terminal_statuses = [
 			'wcpr-reserved',
 			'wcpr-goal-met',
-			'wcpr-charge-pending',
+			'wcpr-charging',
 			'processing',
 			'completed',
-			'wcpr-charge-failed',
-			'wcpr-campaign-failed',
+			'wcpr-charge-fail',
+			'wcpr-camp-failed',
 			'wcpr-cancelled',
 			'cancelled',
 			'refunded',

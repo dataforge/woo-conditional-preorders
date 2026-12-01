@@ -243,40 +243,63 @@ class WCPR_Payment_Update {
 				exit;
 			}
 
-			$token = self::maybe_save_payment_token( $order, $pm_id, $gateway_id );
+			// The order was loaded before the (slow) gateway round-trip above. Serialize
+			// with charge attempts (retry cron, admin retry, campaign batch) and re-check
+			// on a fresh copy: otherwise a charge that succeeded meanwhile would be
+			// overwritten back to goal-met with its idempotency key cleared, and the
+			// charge queued below would bill the customer a second time.
+			// Note: wp_send_json_* exits, which skips finally blocks, so the lock is
+			// released explicitly before every early response.
+			if ( ! WCPR_Payment_Manager::acquire_order_charge_lock( $order_id ) ) {
+				wp_send_json_error( [ 'message' => __( 'A payment attempt is in progress for this order. Please try again in a few minutes.', 'woo-conditional-preorders' ) ] );
+				exit;
+			}
+			$order = wc_get_order( $order_id );
+			if ( ! $order || 'wcpr-charge-fail' !== $order->get_status() || 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
+				WCPR_Payment_Manager::release_order_charge_lock( $order_id );
+				wp_send_json_error( [ 'message' => __( 'This order no longer needs a payment update.', 'woo-conditional-preorders' ) ] );
+				exit;
+			}
 
-			$order->update_meta_data( '_wcpr_stripe_payment_method_id', $pm_id );
-			if ( $customer ) {
-				$order->update_meta_data( '_wcpr_stripe_customer_id', $customer );
-				$order->update_meta_data( '_stripe_customer_id', $customer );
+			try {
+				$token = self::maybe_save_payment_token( $order, $pm_id, $gateway_id );
+
+				$order->update_meta_data( '_wcpr_stripe_payment_method_id', $pm_id );
+				if ( $customer ) {
+					$order->update_meta_data( '_wcpr_stripe_customer_id', $customer );
+					$order->update_meta_data( '_stripe_customer_id', $customer );
+				}
+				$order->update_meta_data( '_wcpr_gateway_id', $gateway_id );
+				$order->update_meta_data( '_payment_method_id', $pm_id );
+				$order->update_meta_data( '_wcpr_verification_status', 'verified' );
+				$order->update_meta_data( '_wcpr_charge_attempts', 0 );
+				$order->update_meta_data( '_wcpr_last_charge_error', '' );
+				$order->delete_meta_data( '_wcpr_charge_attempt_number' );
+				$order->delete_meta_data( '_wcpr_charge_idempotency_key' );
+				$order->delete_meta_data( '_wcpr_retry_same_charge_attempt' );
+				$order->delete_meta_data( '_wcpr_charge_pending_started_at' );
+				if ( $token ) {
+					$order->update_meta_data( '_wcpr_payment_token_id', $token->get_id() );
+					$order->add_payment_token( $token );
+				}
+				$product_id     = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+				$campaign_state = $product_id ? WCPR_Campaign_Manager::get_campaign_state( $product_id ) : '';
+				$order->set_status(
+					WCPR_Campaign_Manager::STATE_ACTIVE === $campaign_state
+						? 'wcpr-reserved'
+						: 'wcpr-goal-met'
+				);
+				$order->add_order_note( __( 'Customer updated payment method via payment update portal. Reservation reactivated.', 'woo-conditional-preorders' ) );
+				$order->save();
+			} finally {
+				// Released before the inline charge_order() fallback below, which takes this lock itself.
+				WCPR_Payment_Manager::release_order_charge_lock( $order_id );
 			}
-			$order->update_meta_data( '_wcpr_gateway_id', $gateway_id );
-			$order->update_meta_data( '_payment_method_id', $pm_id );
-			$order->update_meta_data( '_wcpr_verification_status', 'verified' );
-			$order->update_meta_data( '_wcpr_charge_attempts', 0 );
-			$order->update_meta_data( '_wcpr_last_charge_error', '' );
-			$order->delete_meta_data( '_wcpr_charge_attempt_number' );
-			$order->delete_meta_data( '_wcpr_charge_idempotency_key' );
-			$order->delete_meta_data( '_wcpr_retry_same_charge_attempt' );
-			$order->delete_meta_data( '_wcpr_charge_pending_started_at' );
-			if ( $token ) {
-				$order->update_meta_data( '_wcpr_payment_token_id', $token->get_id() );
-				$order->add_payment_token( $token );
-			}
-			$product_id     = (int) $order->get_meta( '_wcpr_campaign_product_id' );
-			$campaign_state = $product_id ? WCPR_Campaign_Manager::get_campaign_state( $product_id ) : '';
-			$order->set_status(
-				WCPR_Campaign_Manager::STATE_ACTIVE === $campaign_state
-					? 'wcpr-reserved'
-					: 'wcpr-goal-met'
-			);
-			$order->add_order_note( __( 'Customer updated payment method via payment update portal. Reservation reactivated.', 'woo-conditional-preorders' ) );
-			$order->save();
 
 			WCPR_Logger::info( sprintf( 'Order #%d payment method updated by customer. New PM: %s', $order_id, $pm_id ) );
 
 			// If the campaign is already funded/charging, schedule a charge via Action Scheduler
-			// so the order isn't stranded — the retry queue only processes wcpr-charge-failed,
+			// so the order isn't stranded — the retry queue only processes wcpr-charge-fail,
 			// and doing it inline risks an AJAX timeout on a slow Stripe call.
 			if ( in_array( $campaign_state, [ WCPR_Campaign_Manager::STATE_FUNDED, WCPR_Campaign_Manager::STATE_CHARGING ], true ) ) {
 				if ( WCPR_Cron::schedule_single_action_if_missing( 'wcpr_charge_single_order', [ 'order_id' => $order_id ] ) ) {
@@ -346,7 +369,7 @@ class WCPR_Payment_Update {
 		}
 
 		// Only allow payment updates on orders that actually need a new payment method.
-		if ( 'wcpr-charge-failed' !== $order->get_status() ) {
+		if ( 'wcpr-charge-fail' !== $order->get_status() ) {
 			return null;
 		}
 

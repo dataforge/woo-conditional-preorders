@@ -168,6 +168,14 @@ class WCPR_Payment_Manager {
 	 * Returns true on success, false on failure.
 	 */
 	public static function charge_order( WC_Order $order ): bool {
+		// Hard stop against double charging, before any check that could route into
+		// handle_charge_failure(). Re-checked after the lock on a fresh copy below.
+		if ( 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
+			WCPR_Logger::warning( sprintf( 'Order #%d charge skipped: already charged (status "%s").', $order->get_id(), $order->get_status() ) );
+			self::repair_charged_order_status( $order->get_id() );
+			return true;
+		}
+
 		$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
 		if ( ! $product_id ) {
 			return self::handle_charge_failure(
@@ -187,7 +195,7 @@ class WCPR_Payment_Manager {
 			return true;
 		}
 
-		if ( in_array( $status, [ 'wcpr-cancelled', 'wcpr-campaign-failed', 'cancelled', 'refunded' ], true ) ) {
+		if ( in_array( $status, [ 'wcpr-cancelled', 'wcpr-camp-failed', 'cancelled', 'refunded' ], true ) ) {
 			WCPR_Logger::info( sprintf(
 				'Order #%d charge skipped because it is in terminal status "%s".',
 				$order->get_id(),
@@ -196,21 +204,10 @@ class WCPR_Payment_Manager {
 			return true;
 		}
 
-		$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
-		if ( ! in_array( $state, [
-			WCPR_Campaign_Manager::STATE_GOAL_MET,
-			WCPR_Campaign_Manager::STATE_CHARGING,
-			WCPR_Campaign_Manager::STATE_FUNDED,
-		], true )
-		) {
-			return self::handle_charge_failure(
-				$order,
-				'invalid_campaign_state',
-				__( 'The campaign is no longer in a chargeable state.', 'woo-conditional-preorders' )
-			);
-		}
+		// The campaign-state check runs after the lock on a fresh copy (below); doing
+		// it here would write a failure to an unlocked, possibly stale order.
 
-		if ( ! in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ], true ) ) {
+		if ( ! in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ], true ) ) {
 			WCPR_Logger::warning( sprintf(
 				'Order #%d charge skipped because status "%s" is not chargeable.',
 				$order->get_id(),
@@ -234,8 +231,21 @@ class WCPR_Payment_Manager {
 			return false;
 		}
 
+		// Hard stop against double charging: the status can be reverted after a
+		// successful charge (e.g. an admin saving a stale order edit screen, which
+		// re-posts the old status), but the charge flag is only ever set on success.
+		if ( 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
+			WCPR_Logger::warning( sprintf(
+				'Order #%d charge skipped: already charged (status "%s").',
+				$order_id,
+				$order->get_status()
+			) );
+			self::repair_charged_order_status_unlocked( $order );
+			return true;
+		}
+
 		$status = $order->get_status();
-		if ( in_array( $status, [ 'processing', 'completed', 'wcpr-cancelled', 'wcpr-campaign-failed', 'cancelled', 'refunded' ], true ) ) {
+		if ( in_array( $status, [ 'processing', 'completed', 'wcpr-cancelled', 'wcpr-camp-failed', 'cancelled', 'refunded' ], true ) ) {
 			WCPR_Logger::info( sprintf(
 				'Order #%d charge skipped after lock because it is now in status "%s".',
 				$order_id,
@@ -244,7 +254,7 @@ class WCPR_Payment_Manager {
 			return true;
 		}
 
-		if ( ! in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charge-pending', 'wcpr-charge-failed' ], true ) ) {
+		if ( ! in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ], true ) ) {
 			WCPR_Logger::warning( sprintf(
 				'Order #%d charge skipped after lock because status "%s" is not chargeable.',
 				$order_id,
@@ -327,9 +337,19 @@ class WCPR_Payment_Manager {
 			$order->update_meta_data( '_wcpr_charge_attempts', ( (int) $order->get_meta( '_wcpr_charge_attempts' ) ) + 1 );
 			$order->update_meta_data( '_wcpr_last_charge_attempt_at', time() );
 			self::mark_order_charge_succeeded( $order, $product_id );
-			self::restore_order_totals_for_final_charge( $order );
-			$order->set_status( 'processing' );
-			$order->save();
+			try {
+				self::restore_order_totals_for_final_charge( $order );
+				$order->set_status( 'processing' );
+				$order->save();
+				$save_error = self::last_save_error_message( $order );
+				if ( '' !== $save_error ) {
+					throw new \RuntimeException( $save_error );
+				}
+			} catch ( \Throwable $e ) {
+				// Already marked charged, so this finishes the success path rather than
+				// failing the order, and keeps one bad order from aborting a batch.
+				return self::handle_charge_failure( $order, 'exception', $e->getMessage() );
+			}
 			self::do_order_charge_succeeded_action( $order, $product_id );
 			WCPR_Logger::info( sprintf( 'Order #%d: deposit covers full amount, moving directly to processing.', $order->get_id() ) );
 			return true;
@@ -391,6 +411,21 @@ class WCPR_Payment_Manager {
 				]
 			);
 
+			// An off-session confirm normally throws on failure, but don't treat a
+			// returned intent as paid unless Stripe says so (mirrors the WooPayments path).
+			$intent_status = (string) ( $intent->status ?? '' );
+			if ( ! in_array( $intent_status, [ 'succeeded', 'processing' ], true ) ) {
+				return self::handle_charge_failure(
+					$order,
+					'stripe_intent_' . ( $intent_status ?: 'unknown' ),
+					sprintf(
+						/* translators: %s: Stripe PaymentIntent status */
+						__( 'Stripe did not confirm the off-session preorder charge (status: %s).', 'woo-conditional-preorders' ),
+						$intent_status ?: 'unknown'
+					)
+				);
+			}
+
 			// Success.
 			$order->update_meta_data( '_wcpr_last_charge_error', '' );
 			$order->update_meta_data( '_wcpr_last_charge_attempt_at', time() );
@@ -413,6 +448,11 @@ class WCPR_Payment_Manager {
 			);
 			$order->set_status( 'processing' );
 			$order->save();
+			if ( '' !== ( $save_error = self::last_save_error_message( $order ) ) ) {
+				// WooCommerce records a failed write instead of throwing; the charge
+				// went through, so let the already-charged guard persist it.
+				return self::handle_charge_failure( $order, 'save_failed', $save_error );
+			}
 			self::do_order_charge_succeeded_action( $order, $product_id );
 
 			WCPR_Logger::info( sprintf( 'Order #%d charged successfully. PI: %s', $order->get_id(), $intent->id ) );
@@ -431,7 +471,7 @@ class WCPR_Payment_Manager {
 
 		} catch ( \Throwable $e ) {
 			// Catches both Exception subclasses and PHP 7 Error subclasses (TypeError, etc.)
-			// so a fatal in the Stripe SDK never leaves the order stranded in charge-pending.
+			// so a fatal in the Stripe SDK never leaves the order stranded in wcpr-charging.
 			return self::handle_charge_failure( $order, 'exception', $e->getMessage() );
 		}
 		} finally {
@@ -440,6 +480,66 @@ class WCPR_Payment_Manager {
 	}
 
 	private static function handle_charge_failure( WC_Order $order, string $code, string $message, bool $preserve_idempotency = false ): bool {
+		// Never mark an order failed once the gateway has confirmed the charge. The
+		// post-charge save() and wcpr_order_charge_succeeded run inside charge_order()'s
+		// catch-all, so an exception from a status-transition or integration hook
+		// (e.g. Drive provisioning) would otherwise flip a paid order to
+		// wcpr-charge-fail, clear its idempotency key and queue it for a second charge.
+		if ( 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
+			WCPR_Logger::error( sprintf(
+				'Order #%d: post-charge processing raised "%s" (%s) after a successful charge. Order left as charged; not marking failed.',
+				$order->get_id(),
+				$message,
+				$code
+			) );
+			$order->add_order_note( sprintf(
+				/* translators: %s: error message */
+				__( 'Conditional preorder was charged successfully, but post-charge processing raised an error: %s. The order was NOT marked failed; please review it.', 'woo-conditional-preorders' ),
+				esc_html( $message )
+			) );
+
+			// Finish the success path the exception interrupted. If it was thrown before
+			// save(), the charge is only in memory: persist it now, or stale-pending
+			// recovery would later move the order to charge-fail and charge it again.
+			// If it was thrown by a status-transition listener, the order is saved but
+			// wcpr_order_charge_succeeded never fired (the dispatch marker dedupes).
+			$persist_error = '';
+			try {
+				if ( ! $order->has_status( [ 'processing', 'completed' ] ) ) {
+					$order->set_status( 'processing' );
+				}
+				$order->save();
+				$persist_error = self::last_save_error_message( $order );
+			} catch ( \Throwable $e ) {
+				$persist_error = $e->getMessage();
+			}
+
+			if ( '' !== $persist_error ) {
+				// Last resort: get the charge flag into the database on its own, so
+				// charge_order()'s hard stop blocks any retry (and repairs the status).
+				try {
+					$order->save_meta_data();
+				} catch ( \Throwable $e ) {
+					$persist_error .= ' / meta: ' . $e->getMessage();
+				}
+				WCPR_Logger::error( sprintf(
+					'CRITICAL: order #%d was charged but the order could not be saved (%s). Review it manually; do not re-charge.',
+					$order->get_id(),
+					$persist_error
+				) );
+				$order->add_order_note( sprintf(
+					/* translators: %s: error message */
+					__( 'CRITICAL: this conditional preorder was charged, but the order could not be saved (%s). Review it manually and do not charge it again.', 'woo-conditional-preorders' ),
+					esc_html( $persist_error )
+				) );
+				return true;
+			}
+
+			self::attach_woopayments_intent_by_id( $order );
+			self::do_order_charge_succeeded_action( $order, (int) $order->get_meta( '_wcpr_campaign_product_id' ) );
+			return true;
+		}
+
 		$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
 		$attempts   = (int) $order->get_meta( '_wcpr_charge_attempts' );
 
@@ -454,7 +554,7 @@ class WCPR_Payment_Manager {
 		} else {
 			self::clear_charge_attempt_meta( $order );
 		}
-		$order->set_status( 'wcpr-charge-failed' );
+		$order->set_status( 'wcpr-charge-fail' );
 		$order->add_order_note( sprintf(
 			/* translators: 1: error code 2: error message */
 			__( 'Conditional preorder charge failed: %1$s — %2$s', 'woo-conditional-preorders' ),
@@ -560,6 +660,12 @@ class WCPR_Payment_Manager {
 		);
 		$order->set_status( 'processing' );
 		$order->save();
+		if ( '' !== ( $save_error = self::last_save_error_message( $order ) ) ) {
+			// WooCommerce records a failed write instead of throwing; the charge
+			// went through, so let the already-charged guard persist it.
+			return self::handle_charge_failure( $order, 'save_failed', $save_error );
+		}
+		self::attach_woopayments_intent_to_order( $order, $intent );
 		self::do_order_charge_succeeded_action( $order, $product_id );
 
 		WCPR_Logger::info( sprintf( 'Order #%d charged successfully via WooPayments. PI: %s', $order->get_id(), $intent_id ) );
@@ -574,9 +680,188 @@ class WCPR_Payment_Manager {
 		}
 	}
 
+	/**
+	 * Message of the last failed save() of this order, or ''. WooCommerce records
+	 * a failed database write on the order instead of throwing.
+	 */
+	private static function last_save_error_message( WC_Order $order ): string {
+		if ( ! method_exists( $order, 'get_last_save_error' ) ) {
+			return '';
+		}
+		$error = $order->get_last_save_error();
+		return $error ? (string) $error->getMessage() : '';
+	}
+
+	/**
+	 * Move a charged order that is sitting in a pre-charge status back to
+	 * processing (e.g. its status was reverted by a stale order edit screen, or
+	 * the success save never landed), and make sure the success hook has fired.
+	 */
+	private static function repair_charged_order_status( int $order_id ): void {
+		if ( ! self::acquire_order_charge_lock( $order_id ) ) {
+			return;
+		}
+		try {
+			$order = wc_get_order( $order_id );
+			if ( $order ) {
+				self::repair_charged_order_status_unlocked( $order );
+			}
+		} finally {
+			self::release_order_charge_lock( $order_id );
+		}
+	}
+
+	/** Caller must hold the order charge lock and pass a fresh order. */
+	public static function repair_charged_order_status_unlocked( WC_Order $order ): void {
+		if ( 'yes' !== $order->get_meta( '_wcpr_charge_succeeded' ) ) {
+			return;
+		}
+		if ( ! in_array( $order->get_status(), [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ], true ) ) {
+			// Already processing/completed/etc. Never re-fire the success hook from
+			// here: orders charged before the dispatch marker existed would get it twice.
+			return;
+		}
+		// If the original success save never landed, the order still carries the
+		// reservation ($0 / deposit) totals. Only then: never overwrite totals an
+		// admin may have adjusted after the charge.
+		try {
+			$reserved_total = (float) $order->get_meta( '_wcpr_reserved_total' );
+			if ( $reserved_total > 0 && (float) $order->get_total() + 0.01 < $reserved_total ) {
+				self::restore_order_totals_for_final_charge( $order );
+			}
+		} catch ( \Throwable $e ) {
+			WCPR_Logger::warning( sprintf( 'Order #%d: could not restore final totals during repair: %s', $order->get_id(), $e->getMessage() ) );
+		}
+		$order->set_status( 'processing' );
+		$order->add_order_note( __( 'This conditional preorder had already been charged but was in a pre-charge status. Restored to Processing so it is not charged again.', 'woo-conditional-preorders' ) );
+		$order->save();
+		if ( '' !== self::last_save_error_message( $order ) ) {
+			return;
+		}
+		$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+
+		// A success path interrupted before the WooPayments attach left refunds
+		// pointing at the checkout payment.
+		self::attach_woopayments_intent_by_id( $order );
+
+		// Covers a success path that never dispatched (e.g. its save failed).
+		// No-op if it already fired (dispatch marker).
+		self::do_order_charge_succeeded_action( $order, $product_id );
+
+		/**
+		 * Fires after a charged order stuck in a pre-charge status was restored to
+		 * processing. Lets integrations redo post-charge status work (e.g. moving a
+		 * digital-only order on to completed), since wcpr_order_charge_succeeded is
+		 * dispatched only once per order.
+		 *
+		 * @param WC_Order $order
+		 * @param int      $product_id
+		 */
+		try {
+			do_action( 'wcpr_order_charge_status_repaired', $order, $product_id );
+		} catch ( \Throwable $e ) {
+			WCPR_Logger::error( sprintf( 'Order #%d: a wcpr_order_charge_status_repaired listener threw: %s', $order->get_id(), $e->getMessage() ) );
+		}
+
+		// This order may have been the last one keeping the campaign out of FUNDED.
+		if ( $product_id ) {
+			self::maybe_mark_campaign_funded_if_complete( $product_id );
+		}
+	}
+
+	/**
+	 * Attach the order's off-session WooPayments intent (fetched by ID) if the
+	 * order's WooPayments meta doesn't already point at it.
+	 */
+	private static function attach_woopayments_intent_by_id( WC_Order $order ): void {
+		$intent_id  = (string) $order->get_meta( '_wcpr_charge_stripe_intent_id' );
+		$gateway_id = (string) ( $order->get_meta( '_wcpr_gateway_id' ) ?: $order->get_payment_method() );
+		if ( '' === $intent_id || ! self::is_woopayments_gateway( $gateway_id ) ) {
+			return;
+		}
+		if ( $intent_id === (string) $order->get_meta( '_intent_id' ) ) {
+			return;
+		}
+		if ( ! class_exists( '\WCPay\Core\Server\Request\Get_Intention' ) ) {
+			return;
+		}
+		try {
+			$intent = \WCPay\Core\Server\Request\Get_Intention::create( $intent_id )->send();
+		} catch ( \Throwable $e ) {
+			WCPR_Logger::warning( sprintf( 'Order #%d: could not fetch WooPayments intent %s: %s', $order->get_id(), $intent_id, $e->getMessage() ) );
+			$order->add_order_note( sprintf(
+				/* translators: %s: PaymentIntent ID */
+				__( 'Could not record the WooPayments charge details (intent %s) on this order. Refunds may need to be issued from the WooPayments/Stripe dashboard.', 'woo-conditional-preorders' ),
+				esc_html( $intent_id )
+			) );
+			return;
+		}
+		self::attach_woopayments_intent_to_order( $order, $intent );
+	}
+
+	/**
+	 * Record the off-session charge in WooPayments' own order meta (_charge_id,
+	 * _intent_id, _intention_status, ...). WooPayments refunds the charge in
+	 * _charge_id, which otherwise still points at the checkout payment: the
+	 * SetupIntent of a $0 reservation (no charge, so refunds fail) or the deposit
+	 * charge (so the balance can't be refunded from WooCommerce).
+	 *
+	 * @param WC_Order $order  Charged order (already saved as processing).
+	 * @param mixed    $intent WC_Payments_API_Payment_Intention.
+	 */
+	private static function attach_woopayments_intent_to_order( WC_Order $order, $intent ): void {
+		$order_service = self::get_woopayments_order_service();
+		if ( ! $order_service || ! method_exists( $order_service, 'attach_intent_info_to_order' ) ) {
+			return;
+		}
+		// No charge on the intent yet (e.g. status "processing"): attaching would blank
+		// _charge_id. WooPayments' payment_intent.succeeded webhook records it later.
+		if ( ! is_object( $intent ) || ! method_exists( $intent, 'get_charge' ) || ! $intent->get_charge() ) {
+			return;
+		}
+		try {
+			// Deposit orders: the deposit is a separate charge. Once _charge_id points at
+			// the balance charge, WooCommerce can only refund up to the balance; keep the
+			// deposit charge ID on record and tell the admin where to refund it.
+			$deposit_paid      = (float) $order->get_meta( '_wcpr_deposit_paid' );
+			$deposit_charge_id = (string) $order->get_meta( '_charge_id' );
+			if ( $deposit_paid > 0 && '' !== $deposit_charge_id && ! $order->get_meta( '_wcpr_deposit_charge_id' ) ) {
+				$order->update_meta_data( '_wcpr_deposit_charge_id', $deposit_charge_id );
+				$order->add_order_note( sprintf(
+					/* translators: 1: deposit amount, 2: Stripe charge ID */
+					__( 'Refund note: the %1$s deposit was a separate payment (charge %2$s). Refunds from this order screen go against the balance charge only; refund the deposit from the WooPayments/Stripe dashboard.', 'woo-conditional-preorders' ),
+					wp_strip_all_tags( wc_price( $deposit_paid ) ),
+					esc_html( $deposit_charge_id )
+				) );
+			}
+
+			// true: the checkout intent is already "succeeded"; allow overwriting it.
+			$order_service->attach_intent_info_to_order( $order, $intent, true );
+		} catch ( \Throwable $e ) {
+			WCPR_Logger::warning( sprintf( 'Order #%d: could not attach WooPayments charge info: %s', $order->get_id(), $e->getMessage() ) );
+			$order->add_order_note( sprintf(
+				/* translators: %s: error message */
+				__( 'Could not record the WooPayments charge details on this order (%s). Refunds may need to be issued from the WooPayments/Stripe dashboard.', 'woo-conditional-preorders' ),
+				esc_html( $e->getMessage() )
+			) );
+		}
+	}
+
 	private static function do_order_charge_succeeded_action( WC_Order $order, int $product_id ): void {
 		if ( ! $product_id ) {
 			$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+		}
+
+		// Dispatch at most once per order: handle_charge_failure()'s already-charged
+		// guard may call this to finish an interrupted success path.
+		if ( 'yes' === $order->get_meta( '_wcpr_charge_success_dispatched' ) ) {
+			return;
+		}
+		$order->update_meta_data( '_wcpr_charge_success_dispatched', 'yes' );
+		try {
+			$order->save();
+		} catch ( \Throwable $e ) {
+			WCPR_Logger::error( sprintf( 'Order #%d: could not save charge-success dispatch marker: %s', $order->get_id(), $e->getMessage() ) );
 		}
 
 		/**
@@ -589,7 +874,22 @@ class WCPR_Payment_Manager {
 		 * @param WC_Order $order
 		 * @param int      $product_id Campaign product ID.
 		 */
-		do_action( 'wcpr_order_charge_succeeded', $order, $product_id );
+		try {
+			do_action( 'wcpr_order_charge_succeeded', $order, $product_id );
+		} catch ( \Throwable $e ) {
+			// The charge has already been captured; an integration failure must not
+			// bubble into charge_order()'s failure handling.
+			WCPR_Logger::error( sprintf(
+				'Order #%d: a wcpr_order_charge_succeeded listener threw: %s',
+				$order->get_id(),
+				$e->getMessage()
+			) );
+			$order->add_order_note( sprintf(
+				/* translators: %s: error message */
+				__( 'Conditional preorder charged successfully, but an integration hook failed: %s', 'woo-conditional-preorders' ),
+				esc_html( $e->getMessage() )
+			) );
+		}
 	}
 
 	// -------------------------------------------------------------------------
@@ -619,7 +919,7 @@ class WCPR_Payment_Manager {
 		WCPR_Campaign_Manager::set_campaign_state( $product_id, WCPR_Campaign_Manager::STATE_CHARGING );
 
 		// Use CHARGEABLE_STATUSES (wcpr-reserved, wcpr-goal-met only) to prevent double-charging
-		// orders left in wcpr-charge-pending by a previously interrupted batch.
+		// orders left in wcpr-charging by a previously interrupted batch.
 		$orders  = WCPR_Campaign_Manager::get_chargeable_orders( $product_id );
 		$success = 0;
 		$failed  = 0;
@@ -630,14 +930,26 @@ class WCPR_Payment_Manager {
 				return compact( 'success', 'failed' );
 			}
 
-			// Move orders to charge-pending first so we know the batch has started.
+			// Move orders to wcpr-charging first so we know the batch has started.
+			// Under each order's charge lock on a fresh copy: the list was loaded before
+			// any lock, and a single-order charge may have completed one meanwhile.
 			foreach ( $orders as $order ) {
-				$status = $order->get_status();
-				if ( in_array( $status, [ 'wcpr-reserved', 'wcpr-goal-met' ], true ) ) {
-					$order->set_status( 'wcpr-charge-pending' );
-					$order->update_meta_data( '_wcpr_charge_pending_started_at', time() );
-					$order->add_order_note( __( 'Preorder charge batch started. Order queued for charging.', 'woo-conditional-preorders' ) );
-					$order->save();
+				if ( ! self::acquire_order_charge_lock( $order->get_id() ) ) {
+					continue;
+				}
+				try {
+					$fresh = wc_get_order( $order->get_id() );
+					if ( $fresh
+						&& 'yes' !== $fresh->get_meta( '_wcpr_charge_succeeded' )
+						&& in_array( $fresh->get_status(), [ 'wcpr-reserved', 'wcpr-goal-met' ], true )
+					) {
+						$fresh->set_status( 'wcpr-charging' );
+						$fresh->update_meta_data( '_wcpr_charge_pending_started_at', time() );
+						$fresh->add_order_note( __( 'Preorder charge batch started. Order queued for charging.', 'woo-conditional-preorders' ) );
+						$fresh->save();
+					}
+				} finally {
+					self::release_order_charge_lock( $order->get_id() );
 				}
 			}
 
@@ -704,7 +1016,7 @@ class WCPR_Payment_Manager {
 	 */
 	private static function has_pending_or_failed_charge_orders( int $product_id ): bool {
 		$orders = wc_get_orders( [
-			'status'     => [ 'wcpr-charge-pending', 'wcpr-charge-failed' ],
+			'status'     => [ 'wcpr-charging', 'wcpr-charge-fail' ],
 			'limit'      => 1,
 			'return'     => 'objects',
 			'meta_query' => [
@@ -744,62 +1056,76 @@ class WCPR_Payment_Manager {
 	// -------------------------------------------------------------------------
 
 	/**
-	 * Scans all orders in wcpr-charge-failed status and retries those whose
+	 * Scans all orders in wcpr-charge-fail status and retries those whose
 	 * campaign has retry enabled and whose interval and attempt ceiling allow it.
 	 * Called every 6 hours by Action Scheduler.
 	 */
 	public static function process_retry_queue(): void {
+		self::repair_charged_orders_in_precharge_statuses();
 		self::recover_stale_charge_pending_orders();
 
-		$page  = 1;
-		$limit = 100;
+		// Snapshot IDs up front: successful retries leave this status, so paging the
+		// live result set with an offset would skip orders.
+		$failed_order_ids = wc_get_orders( [
+			'status' => [ 'wcpr-charge-fail' ],
+			'limit'  => -1,
+			'return' => 'ids',
+		] );
 
-		do {
-			$failed_orders = wc_get_orders( [
-				'status' => [ 'wcpr-charge-failed' ],
-				'limit'  => $limit,
-				'paged'  => $page,
-				'return' => 'objects',
-			] );
+		foreach ( $failed_order_ids as $failed_order_id ) {
+			$order = wc_get_order( $failed_order_id );
+			if ( ! $order || 'wcpr-charge-fail' !== $order->get_status() ) {
+				continue;
+			}
 
-			foreach ( $failed_orders as $order ) {
-				$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
-				if ( ! $product_id ) {
+			$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+			if ( ! $product_id ) {
+				continue;
+			}
+
+			// Only retry for funded/charging campaigns — not for cancelled or failed ones.
+			$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
+			if ( ! in_array( $state, [ WCPR_Campaign_Manager::STATE_FUNDED, WCPR_Campaign_Manager::STATE_CHARGING ], true ) ) {
+				continue;
+			}
+
+			if ( 'yes' !== get_post_meta( $product_id, '_wcpr_retry_enabled', true ) ) {
+				continue;
+			}
+
+			$max_attempts    = max( 1, (int) ( get_post_meta( $product_id, '_wcpr_retry_max_attempts', true ) ?: 3 ) );
+			$interval_days   = max( 1, (int) ( get_post_meta( $product_id, '_wcpr_retry_interval_days', true ) ?: 3 ) );
+			$attempts        = (int) $order->get_meta( '_wcpr_charge_attempts' );
+			$last_attempt_at = (int) $order->get_meta( '_wcpr_last_charge_attempt_at' );
+
+			if ( $attempts >= $max_attempts ) {
+				continue;
+			}
+
+			$next_attempt_after = $last_attempt_at + ( $interval_days * DAY_IN_SECONDS );
+			if ( time() < $next_attempt_after ) {
+				continue;
+			}
+
+			WCPR_Logger::info( sprintf(
+				'Retrying charge for order #%d (attempt %d of %d).',
+				$order->get_id(),
+				$attempts + 1,
+				$max_attempts
+			) );
+
+			// Flip to charging under the order lock on a fresh copy, so a concurrent
+			// admin cancel or payment update isn't overwritten by this stale object
+			// (which would resurrect a cancelled reservation and charge it).
+			if ( ! self::acquire_order_charge_lock( $order->get_id() ) ) {
+				continue;
+			}
+			try {
+				$order = wc_get_order( $order->get_id() );
+				if ( ! $order || 'wcpr-charge-fail' !== $order->get_status() || 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
 					continue;
 				}
-
-				// Only retry for funded/charging campaigns — not for cancelled or failed ones.
-				$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
-				if ( ! in_array( $state, [ WCPR_Campaign_Manager::STATE_FUNDED, WCPR_Campaign_Manager::STATE_CHARGING ], true ) ) {
-					continue;
-				}
-
-				if ( 'yes' !== get_post_meta( $product_id, '_wcpr_retry_enabled', true ) ) {
-					continue;
-				}
-
-				$max_attempts    = max( 1, (int) ( get_post_meta( $product_id, '_wcpr_retry_max_attempts', true ) ?: 3 ) );
-				$interval_days   = max( 1, (int) ( get_post_meta( $product_id, '_wcpr_retry_interval_days', true ) ?: 3 ) );
-				$attempts        = (int) $order->get_meta( '_wcpr_charge_attempts' );
-				$last_attempt_at = (int) $order->get_meta( '_wcpr_last_charge_attempt_at' );
-
-				if ( $attempts >= $max_attempts ) {
-					continue;
-				}
-
-				$next_attempt_after = $last_attempt_at + ( $interval_days * DAY_IN_SECONDS );
-				if ( time() < $next_attempt_after ) {
-					continue;
-				}
-
-				WCPR_Logger::info( sprintf(
-					'Retrying charge for order #%d (attempt %d of %d).',
-					$order->get_id(),
-					$attempts + 1,
-					$max_attempts
-				) );
-
-				$order->set_status( 'wcpr-charge-pending' );
+				$order->set_status( 'wcpr-charging' );
 				$order->update_meta_data( '_wcpr_charge_pending_started_at', time() );
 				$order->add_order_note( sprintf(
 					/* translators: 1: attempt number, 2: max attempts */
@@ -808,67 +1134,119 @@ class WCPR_Payment_Manager {
 					$max_attempts
 				) );
 				$order->save();
-
-				$success = self::charge_order( $order );
-
-				if ( $success ) {
-					self::maybe_mark_campaign_funded_if_complete( $product_id );
-				} else {
-					$new_attempts = (int) $order->get_meta( '_wcpr_charge_attempts' );
-					if ( $new_attempts >= $max_attempts ) {
-						$order->add_order_note( __( 'Maximum charge retry attempts reached. No further automatic retries will be attempted.', 'woo-conditional-preorders' ) );
-						$order->save();
-
-						/**
-						 * Fires when a preorder order has exhausted all charge retry attempts.
-						 *
-						 * @param WC_Order $order
-						 * @param int      $product_id
-						 */
-						do_action( 'wcpr_charge_retries_exhausted', $order, $product_id );
-						// Send a final payment failed email at exhaustion so the customer
-						// knows to update their payment method.
-						do_action( 'wcpr_send_payment_failed_email', $order, true );
-					} else {
-						// Re-send payment failed email for each failed retry.
-						do_action( 'wcpr_send_payment_failed_email', $order );
-					}
-				}
+			} finally {
+				self::release_order_charge_lock( $failed_order_id );
 			}
 
-			$page++;
-		} while ( count( $failed_orders ) === $limit );
+			$success = self::charge_order( $order );
+
+			// charge_order() reloads the order under its lock and records the failed
+			// attempt on that copy; re-read so the exhaustion check sees the new count.
+			$order = wc_get_order( $order->get_id() ) ?: $order;
+
+			if ( $success ) {
+				self::maybe_mark_campaign_funded_if_complete( $product_id );
+			} else {
+				$new_attempts = (int) $order->get_meta( '_wcpr_charge_attempts' );
+				if ( $new_attempts >= $max_attempts ) {
+					$order->add_order_note( __( 'Maximum charge retry attempts reached. No further automatic retries will be attempted.', 'woo-conditional-preorders' ) );
+					$order->save();
+
+					/**
+					 * Fires when a preorder order has exhausted all charge retry attempts.
+					 *
+					 * @param WC_Order $order
+					 * @param int      $product_id
+					 */
+					do_action( 'wcpr_charge_retries_exhausted', $order, $product_id );
+					// Send a final payment failed email at exhaustion so the customer
+					// knows to update their payment method.
+					do_action( 'wcpr_send_payment_failed_email', $order, true );
+				} else {
+					// Re-send payment failed email for each failed retry.
+					do_action( 'wcpr_send_payment_failed_email', $order );
+				}
+			}
+		}
 	}
 
 	/**
-	 * Moves old charge-pending orders back into a retryable failed state.
+	 * Sweep for charged orders sitting in a pre-charge status, whatever got them
+	 * there (a success save that failed after the charge flag was persisted via
+	 * meta, a status reverted by a stale edit screen, a skipped admin cancel).
+	 * Nothing else revisits them once a campaign is funded or retries are used up,
+	 * and they keep the campaign out of FUNDED.
+	 */
+	private static function repair_charged_orders_in_precharge_statuses(): void {
+		$ids = wc_get_orders( [
+			'status'     => [ 'wcpr-reserved', 'wcpr-goal-met', 'wcpr-charging', 'wcpr-charge-fail' ],
+			'limit'      => -1,
+			'return'     => 'ids',
+			'meta_query' => [
+				[
+					'key'   => '_wcpr_charge_succeeded',
+					'value' => 'yes',
+				],
+			],
+		] );
+		foreach ( $ids as $id ) {
+			self::repair_charged_order_status( (int) $id );
+		}
+	}
+
+	/**
+	 * Moves old wcpr-charging orders back into a retryable failed state.
 	 */
 	private static function recover_stale_charge_pending_orders(): void {
 		$cutoff = time() - self::STALE_CHARGE_PENDING_TTL;
 
-		do {
-			$pending_orders = wc_get_orders( [
-				'status'     => [ 'wcpr-charge-pending' ],
-				'limit'      => 100,
-				'return'     => 'objects',
-				'meta_query' => [
-					[
-						'key'     => '_wcpr_charge_pending_started_at',
-						'value'   => $cutoff,
-						'compare' => '<',
-						'type'    => 'NUMERIC',
-					],
+		// Snapshot IDs: re-querying the first page until it comes back short loops
+		// forever once 100+ stale orders are skipped by the checks below.
+		$pending_order_ids = wc_get_orders( [
+			'status'     => [ 'wcpr-charging' ],
+			'limit'      => -1,
+			'return'     => 'ids',
+			'meta_query' => [
+				[
+					'key'     => '_wcpr_charge_pending_started_at',
+					'value'   => $cutoff,
+					'compare' => '<',
+					'type'    => 'NUMERIC',
 				],
-			] );
+			],
+		] );
 
-			foreach ( $pending_orders as $order ) {
-				$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
-				if ( ! $product_id ) {
-					continue;
-				}
+		foreach ( $pending_order_ids as $pending_order_id ) {
+			$order = wc_get_order( $pending_order_id );
+			if ( ! $order || 'wcpr-charging' !== $order->get_status() ) {
+				continue;
+			}
 
-				$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
-				if ( ! in_array( $state, [ WCPR_Campaign_Manager::STATE_GOAL_MET, WCPR_Campaign_Manager::STATE_CHARGING, WCPR_Campaign_Manager::STATE_FUNDED ], true ) ) {
+			// A charge that went through but whose success save didn't land must be
+			// restored, never moved to charge-fail (which would queue a second charge).
+			if ( 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
+				self::repair_charged_order_status( (int) $pending_order_id );
+				continue;
+			}
+
+			$product_id = (int) $order->get_meta( '_wcpr_campaign_product_id' );
+			if ( ! $product_id ) {
+				continue;
+			}
+
+			$state = WCPR_Campaign_Manager::get_campaign_state( $product_id );
+			if ( ! in_array( $state, [ WCPR_Campaign_Manager::STATE_GOAL_MET, WCPR_Campaign_Manager::STATE_CHARGING, WCPR_Campaign_Manager::STATE_FUNDED ], true ) ) {
+				continue;
+			}
+
+			// Serialize with any running charge for this order and re-check on a fresh
+			// copy, so a charge that completes meanwhile isn't overwritten as failed.
+			if ( ! self::acquire_order_charge_lock( (int) $pending_order_id ) ) {
+				continue;
+			}
+			try {
+				$order = wc_get_order( $pending_order_id );
+				if ( ! $order || 'wcpr-charging' !== $order->get_status() || 'yes' === $order->get_meta( '_wcpr_charge_succeeded' ) ) {
 					continue;
 				}
 
@@ -878,13 +1256,15 @@ class WCPR_Payment_Manager {
 				if ( $order->get_meta( '_wcpr_charge_idempotency_key' ) ) {
 					$order->update_meta_data( '_wcpr_retry_same_charge_attempt', 'yes' );
 				}
-				$order->set_status( 'wcpr-charge-failed' );
+				$order->set_status( 'wcpr-charge-fail' );
 				$order->add_order_note( __( 'Preorder charge was marked pending for too long and has been moved back to failed so it can be retried.', 'woo-conditional-preorders' ) );
 				$order->save();
-
-				do_action( 'wcpr_order_charge_failed', $order, $product_id, 'stale_charge_pending', 'Charge pending timeout.' );
+			} finally {
+				self::release_order_charge_lock( (int) $pending_order_id );
 			}
-		} while ( count( $pending_orders ) === 100 );
+
+			do_action( 'wcpr_order_charge_failed', $order, $product_id, 'stale_charge_pending', 'Charge pending timeout.' );
+		}
 	}
 
 	// -------------------------------------------------------------------------
